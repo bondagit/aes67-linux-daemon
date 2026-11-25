@@ -83,11 +83,13 @@ class NmosManager {
     // IS-04
     std::string receiver_id;
     std::string receiver_json;
+    std::string transport{"urn:x-nmos:transport:rtp.mcast"};
     // IS-05 staged
     bool        staged_master_enable{false};
     std::string staged_sender_id;   // "" = null
     Is05Activation staged_act;
     ReceiverTp  staged_tp;
+    std::string staged_transport{"urn:x-nmos:transport:rtp.mcast"};
     // IS-05 active
     bool        active_master_enable{false};
     std::string active_sender_id;
@@ -130,7 +132,8 @@ class NmosManager {
                                 const std::string& active_receiver_id) const;
   std::string build_receiver_json(const StreamSink& sink,
                                   const std::string& receiver_id,
-                                  const std::string& active_sender_id) const;
+                                  const std::string& active_sender_id,
+                                  const std::string& transport = "") const;
 
   // ---- IS-05 ----
   void setup_connection_api();

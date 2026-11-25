@@ -468,8 +468,24 @@ std::string NmosManager::build_sender_json(const StreamSource& src,
 
 std::string NmosManager::build_receiver_json(const StreamSink& sink,
                                               const std::string& receiver_id,
-                                              const std::string& active_sender_id) const {
+                                              const std::string& active_sender_id,
+                                              const std::string& transport_override) const {
   std::ostringstream ss;
+  std::string transport = "urn:x-nmos:transport:rtp.mcast";
+  if (!transport_override.empty()) {
+    transport = transport_override;
+  } else if (sink.use_sdp && !sink.sdp.empty()) {
+    std::string dest_ip;
+    auto pos = sink.sdp.find("c=IN IP4 ");
+    if (pos != std::string::npos) {
+      pos += 9;
+      auto end = sink.sdp.find_first_of("/\r\n", pos);
+      dest_ip = sink.sdp.substr(pos, end - pos);
+    }
+    transport = dest_ip.empty() || is_multicast(dest_ip)
+                    ? "urn:x-nmos:transport:rtp.mcast"
+                    : "urn:x-nmos:transport:rtp.ucast";
+  }
   ss << "{"
      << "\n  \"id\": \"" << receiver_id << "\""
      << ",\n  \"version\": \"" << make_version() << "\""
@@ -477,7 +493,7 @@ std::string NmosManager::build_receiver_json(const StreamSink& sink,
      << ",\n  \"description\": \"\""
      << ",\n  \"tags\": {}"
      << ",\n  \"device_id\": \"" << device_id_ << "\""
-     << ",\n  \"transport\": \"urn:x-nmos:transport:rtp.mcast\""
+     << ",\n  \"transport\": \"" << transport << "\""
      << ",\n  \"interface_bindings\": [\""
      << config_->get_interface_name(0) << "\"]"
      << ",\n  \"format\": \"urn:x-nmos:format:audio\""
@@ -973,8 +989,13 @@ bool NmosManager::patch_receiver_staged(uint8_t daemon_id,
     const auto& leg = tp_child->begin()->second;
     if (auto v = leg.get_optional<std::string>("interface_ip"))
       rr.staged_tp.interface_ip = *v;
-    if (auto v = leg.get_optional<std::string>("multicast_ip"))
+    if (auto v = leg.get_optional<std::string>("multicast_ip")) {
       rr.staged_tp.multicast_ip = (*v == "null") ? "" : *v;
+      rr.staged_transport =
+          *v == "null" || v->empty()
+              ? "urn:x-nmos:transport:rtp.ucast"
+              : "urn:x-nmos:transport:rtp.mcast";
+    }
     if (auto v = leg.get_optional<uint16_t>("destination_port"))
       rr.staged_tp.destination_port = *v;
     if (auto v = leg.get_optional<std::string>("source_ip"))
@@ -1132,6 +1153,7 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
   bool        master_enable;
   std::string sender_id;
   ReceiverTp  tp;
+  std::string staged_transport;
   std::string activation_time;
   std::string staged_act_mode;
   {
@@ -1141,6 +1163,7 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
     master_enable   = it->second.staged_master_enable;
     sender_id       = it->second.staged_sender_id;
     tp              = it->second.staged_tp;
+    staged_transport = it->second.staged_transport;
     activation_time = it->second.staged_act.activation_time;
     staged_act_mode = it->second.staged_act.mode;
   }
@@ -1162,8 +1185,12 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
       // Remote sender: query registry for manifest_href, then fetch SDP
       fetch_remote_sender_sdp(sender_id, sdp);
     }
-    if (!sdp.empty())
+    if (!sdp.empty()) {
       tp = build_receiver_tp_from_sdp(sdp);
+      staged_transport = tp.multicast_ip.empty()
+                             ? "urn:x-nmos:transport:rtp.ucast"
+                             : "urn:x-nmos:transport:rtp.mcast";
+    }
   }
 
   // Reject non-audio SDPs before touching active state or calling add_sink.
@@ -1189,6 +1216,7 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
     rr.active_act.mode      = staged_act_mode;
     rr.active_act.activation_time = activation_time;
     rr.active_tp            = tp;
+    rr.transport            = staged_transport;
     // Preserve across the remove+add observer cycle triggered by add_sink below
     preserved_active_sender_ids_[daemon_id] = rr.active_sender_id;
   }
@@ -1219,7 +1247,8 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
     auto it = receivers_.find(daemon_id);
     if (it != receivers_.end()) {
       it->second.receiver_json = build_receiver_json(
-          sink, it->second.receiver_id, it->second.active_sender_id);
+          sink, it->second.receiver_id, it->second.active_sender_id,
+          it->second.transport);
     }
   }
 }
@@ -1427,7 +1456,10 @@ void NmosManager::setup_connection_api() {
       std::shared_lock lock(resources_mutex_);
       for (const auto& [id, sr] : senders_) {
         if (sr.sender_id == uuid) {
-          conn_ok(res, "\"urn:x-nmos:transport:rtp.mcast\""); return;
+          std::string transport = is_multicast(sr.active_tp.destination_ip)
+                                      ? "urn:x-nmos:transport:rtp.mcast"
+                                      : "urn:x-nmos:transport:rtp.ucast";
+          conn_ok(res, "\"" + transport + "\""); return;
         }
       }
       conn_not_found(res);
@@ -1518,7 +1550,7 @@ void NmosManager::setup_connection_api() {
       std::shared_lock lock(resources_mutex_);
       for (const auto& [id, rr] : receivers_) {
         if (rr.receiver_id == uuid) {
-          conn_ok(res, "\"urn:x-nmos:transport:rtp.mcast\""); return;
+          conn_ok(res, "\"" + rr.transport + "\""); return;
         }
       }
       conn_not_found(res);
@@ -1785,7 +1817,12 @@ bool NmosManager::register_sink_local(uint8_t id) {
   std::unique_lock lock(resources_mutex_);
   ReceiverResources& rr   = receivers_[id];
   rr.receiver_id          = receiver_id;
-  rr.receiver_json        = build_receiver_json(sink, receiver_id, "");
+  rr.transport            = tp.multicast_ip.empty() && connected
+                                ? "urn:x-nmos:transport:rtp.ucast"
+                                : "urn:x-nmos:transport:rtp.mcast";
+  rr.staged_transport     = rr.transport;
+  rr.receiver_json        = build_receiver_json(
+      sink, receiver_id, "", rr.transport);
   rr.staged_master_enable = connected;
   rr.staged_tp            = tp;
   rr.active_master_enable = connected;
@@ -1795,7 +1832,8 @@ bool NmosManager::register_sink_local(uint8_t id) {
   if (pres != preserved_active_sender_ids_.end()) {
     rr.active_sender_id  = pres->second;
     preserved_active_sender_ids_.erase(pres);
-    rr.receiver_json = build_receiver_json(sink, receiver_id, rr.active_sender_id);
+    rr.receiver_json = build_receiver_json(
+        sink, receiver_id, rr.active_sender_id, rr.transport);
   }
   rebuild_device_json_locked();
   return true;
