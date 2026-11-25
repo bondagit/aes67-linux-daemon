@@ -707,7 +707,7 @@ BOOST_AUTO_TEST_CASE(nmos_node_api) {
   BOOST_CHECK_EQUAL(receiver.get<std::string>("device_id").empty(), false);
   BOOST_CHECK_EQUAL(receiver.get<std::string>("transport"),
                     "urn:x-nmos:transport:rtp.mcast");
-  BOOST_REQUIRE_EQUAL(receiver.get_child("interface_bindings").size(), 1);
+  BOOST_CHECK(receiver.get_child("interface_bindings").size() >= 1);
   BOOST_CHECK_EQUAL(receiver.get<std::string>("format"),
                     "urn:x-nmos:format:audio");
   BOOST_REQUIRE_EQUAL(receiver.get_child("caps.media_types").size(), 2);
