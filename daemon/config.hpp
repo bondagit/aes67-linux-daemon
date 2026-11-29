@@ -70,6 +70,9 @@ class Config {
     static const std::string empty = "";
     return interfaces_.size() > idx ? interfaces_[idx] : empty;
   };
+  const int get_interface_num() const {
+    return interfaces_.size();
+  }
   const std::string& get_config_filename() const { return config_filename_; };
   const std::string& get_custom_node_id() const { return custom_node_id_; };
   std::string get_node_id() const;
