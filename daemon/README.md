@@ -374,7 +374,10 @@ where:
 > JSON string specifying the network interface(s) used for the NMOS Node API.
 > Multiple interfaces may be comma-separated. The Node API listens on and
 > advertises each interface. If omitted or empty, the first interface in
-> `interface_name` is used.
+> `interface_name` is used. The Node `href` and sender `manifest_href` use the
+> local address selected by the system route to `nmos_registry_address`. That
+> address must be among the configured NMOS interfaces; otherwise NMOS
+> initialization fails with an error identifying the routed address.
 
 > **nmos\_label**
 > JSON string specifying the NMOS label.

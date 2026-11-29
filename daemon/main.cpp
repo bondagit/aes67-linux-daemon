@@ -45,7 +45,7 @@ namespace po = boost::program_options;
 namespace postyle = boost::program_options::command_line_style;
 namespace logging = boost::log;
 
-static const std::string version("bondagit-4.1.3");
+static const std::string version("bondagit-4.1.0");
 static std::atomic<bool> terminate = false;
 
 void termination_handler(int signum) {
@@ -60,6 +60,11 @@ bool is_terminated() {
 
 const std::string& get_version() {
   return version;
+}
+
+void exit_with_error(const std::string& msg) {
+  BOOST_LOG_TRIVIAL(fatal) << "main:: fatal error: " << msg;
+  exit(EXIT_FAILURE);
 }
 
 int main(int argc, char* argv[]) {
@@ -158,31 +163,31 @@ int main(int argc, char* argv[]) {
       auto driver = DriverManager::create();
       /* setup and init driver */
       if (driver == nullptr || !driver->init(*config)) {
-        throw std::runtime_error(std::string("DriverManager:: init failed"));
+        exit_with_error("DriverManager:: init failed");
       }
 
       /* start browser */
       auto browser = Browser::create(config);
       if (browser == nullptr || !browser->init()) {
-        throw std::runtime_error(std::string("Browser:: init failed"));
+        exit_with_error("Browser:: init failed");
       }
 
       /* start session manager */
       auto session_manager = SessionManager::create(driver, browser, config);
       if (session_manager == nullptr || !session_manager->init()) {
-        throw std::runtime_error(std::string("SessionManager:: init failed"));
+        exit_with_error("SessionManager:: init failed");
       }
 
       /* start mDNS server */
       MDNSServer mdns_server(session_manager, config);
       if (config->get_mdns_enabled() && !mdns_server.init()) {
-        throw std::runtime_error(std::string("MDNSServer:: init failed"));
+        exit_with_error("MDNSServer:: init failed");
       }
 
       /* start rtsp server */
       RtspServer rtsp_server(session_manager, config);
       if (!rtsp_server.init()) {
-        throw std::runtime_error(std::string("RtspServer:: init failed"));
+        exit_with_error("RtspServer:: init failed");
       }
 
       /* start streamer */
@@ -190,7 +195,7 @@ int main(int argc, char* argv[]) {
       auto streamer = Streamer::create(session_manager, config);
       if (config->get_streamer_enabled() &&
           (streamer == nullptr || !streamer->init())) {
-        throw std::runtime_error(std::string("Streamer:: init failed"));
+        exit_with_error("Streamer:: init failed");
       }
 
       /* start http server */
@@ -199,7 +204,7 @@ int main(int argc, char* argv[]) {
       HttpServer http_server(session_manager, browser, config);
 #endif
       if (!http_server.init()) {
-        throw std::runtime_error(std::string("HttpServer:: init failed"));
+        exit_with_error("HttpServer:: init failed");
       }
 
       /* load session status from file */
@@ -210,7 +215,7 @@ int main(int argc, char* argv[]) {
       if (config->get_nmos_enabled()) {
         nmos_manager = NmosManager::create(session_manager, config);
         if (nmos_manager == nullptr || !nmos_manager->init()) {
-          throw std::runtime_error(std::string("NmosManager:: init failed"));
+          exit_with_error("NmosManager:: init failed");
         }
       }
 
@@ -263,50 +268,49 @@ int main(int argc, char* argv[]) {
       /* stop NMOS manager */
       if (config->get_nmos_enabled() && nmos_manager) {
         if (!nmos_manager->terminate()) {
-          throw std::runtime_error(std::string("NmosManager:: terminate failed"));
+          exit_with_error("NmosManager:: terminate failed");
         }
       }
 
       /* stop http server */
       if (!http_server.terminate()) {
-        throw std::runtime_error(std::string("HttpServer:: terminate failed"));
+        exit_with_error("HttpServer:: terminate failed");
       }
 
       /* stop streamer */
 #ifdef _USE_STREAMER_
       if (config->get_streamer_enabled()) {
         if (!streamer->terminate()) {
-          throw std::runtime_error(std::string("Streamer:: terminate failed"));
+          exit_with_error("Streamer:: terminate failed");
         }
       }
 #endif
 
       /* stop rtsp server */
       if (!rtsp_server.terminate()) {
-        throw std::runtime_error(std::string("RtspServer:: terminate failed"));
+        exit_with_error("RtspServer:: terminate failed");
       }
 
       /* stop mDNS server */
       if (config->get_mdns_enabled()) {
         if (!mdns_server.terminate()) {
-          throw std::runtime_error(std::string("MDNServer:: terminate failed"));
+          exit_with_error("MDNServer:: terminate failed");
         }
       }
 
       /* stop session manager */
       if (!session_manager->terminate()) {
-        throw std::runtime_error(
-            std::string("SessionManager:: terminate failed"));
+        exit_with_error("SessionManager:: terminate failed");
       }
 
       /* stop browser */
       if (!browser->terminate()) {
-        throw std::runtime_error(std::string("Browser:: terminate failed"));
+        exit_with_error("Browser:: terminate failed");
       }
 
       /* stop driver manager */
       if (!driver->terminate(*config)) {
-        throw std::runtime_error(
+        exit_with_error(
             std::string("DriverManager:: terminate failed"));
       }
 
