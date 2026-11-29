@@ -39,6 +39,8 @@
 #include "session_manager.hpp"
 #include "interface.hpp"
 
+uint8_t SessionManager::stream_id_max = 0;
+
 static uint8_t get_codec_word_length(std::string_view codec) {
   if (codec == "L16") {
     return 2;
@@ -742,7 +744,8 @@ std::string SessionManager::get_source_sdp_(uint32_t id,
   bool dup_entry =
       info.st20227_enabled && !sec_ip_str.empty() /* &&
        (info.stream[0].m_ui32DestIP != info.stream[1].m_ui32DestIP ||
-        info.stream[0].m_usDestPort != info.stream[1].m_usDestPort)*/;
+        info.stream[0].m_usDestPort != info.stream[1].m_usDestPort)*/
+      ;
 
   // need a 12 digit precision for ptime
   std::ostringstream ss_ptime;

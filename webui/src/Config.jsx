@@ -82,8 +82,13 @@ class Config extends Component {
       nmosRegistryAddressErr: false,
       nmosRegistryPort: '',
       nmosRegistryPortErr: false,
+      nmosQueryAddress: '',
+      nmosQueryAddressErr: false,
+      nmosQueryPort: '',
+      nmosQueryPortErr: false,
       nmosNodePort: '',
       nmosNodePortErr: false,
+      nmosInterfaceName: '',
     };
     this.onSubmit = this.onSubmit.bind(this);
     this.inputIsValid = this.inputIsValid.bind(this);
@@ -140,7 +145,10 @@ class Config extends Component {
             nmosEnabled: data.nmos_enabled,
             nmosRegistryAddress: data.nmos_registry_address,
             nmosRegistryPort: data.nmos_registry_port,
+            nmosQueryAddress: data.nmos_query_address,
+            nmosQueryPort: data.nmos_query_port,            
             nmosNodePort: data.nmos_node_port,
+            nmosInterfaceName: data.nmos_interface_name,
             isConfigLoading: false
 	  }))
       .catch(err => this.setState({isConfigLoading: false}));
@@ -168,6 +176,10 @@ class Config extends Component {
       !this.state.streamerFileDurationIntervalErr &&
       !this.state.syslogServerErr &&
       (!this.state.customNodeIdErr || this.state.customNodeId  === '') &&
+      !this.state.nmosQueryAddressErr &&
+      !this.state.nmosRegistryPortErr &&      
+      !this.state.nmosQueryAddressErr &&      
+      !this.state.nmosQueryPortErr &&      
       !this.state.isVersionLoading &&
       !this.state.isConfigLoading;
   }
@@ -200,7 +212,10 @@ class Config extends Component {
       this.state.nmosEnabled,
       this.state.nmosRegistryAddress,
       this.state.nmosRegistryPort,
-      this.state.nmosNodePort)
+      this.state.nmosQueryAddress,      
+      this.state.nmosQueryPort,
+      this.state.nmosNodePort,
+      this.state.nmosInterfaceName)
     .then(response => toast.success('Applying new configuration ...'));
   }
 
@@ -350,12 +365,24 @@ class Config extends Component {
             <th align="left"> <input type="checkbox" onChange={e => this.setState({nmosEnabled: e.target.checked})} checked={this.state.nmosEnabled ? true : false}/> </th>
           </tr>
           <tr>
+            <th align="left"> <label>NMOS Interface Name</label> </th>
+            <th align="left"> <input placeholder="eth0,eth1" value={this.state.nmosInterfaceName} onChange={e => this.setState({nmosInterfaceName: e.target.value})} /> </th>
+          </tr>
+          <tr>
             <th align="left"> <label>NMOS Registry Address</label> </th>
             <th align="left"> <input value={this.state.nmosRegistryAddress} onChange={e => this.setState({nmosRegistryAddress: e.target.value, nmosRegistryAddressErr: !e.currentTarget.checkValidity()})} /> </th>
           </tr>
           <tr>
             <th align="left"> <label>NMOS Registry Port</label> </th>
             <th align="left"> <input type='number' min='0' max='65535' value={this.state.nmosRegistryPort} onChange={e => this.setState({nmosRegistryPort: e.target.value, nmosRegistryPortErr: !e.currentTarget.checkValidity()})} /> </th>
+          </tr>
+          <tr>
+            <th align="left"> <label>NMOS Query Address</label> </th>
+            <th align="left"> <input value={this.state.nmosQueryAddress} onChange={e => this.setState({nmosQueryAddress: e.target.value, nmosQueryAddressErr: !e.currentTarget.checkValidity()})} /> </th>
+          </tr>
+          <tr>
+            <th align="left"> <label>NMOS Query Port</label> </th>
+            <th align="left"> <input type='number' min='1' max='65535' value={this.state.nmosQueryPort} onChange={e => this.setState({nmosQueryPort: e.target.value, nmosQueryPortErr: !e.currentTarget.checkValidity()})} /> </th>
           </tr>
           <tr>
             <th align="left"> <label>NMOS Node Port</label> </th>
