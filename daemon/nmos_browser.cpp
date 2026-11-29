@@ -172,9 +172,11 @@ bool NmosBrowser::get_remote_sources(std::list<NmosSource>& sources) {
     const bool rtp_transport = transport == "urn:x-nmos:transport:rtp" ||
                                transport == "urn:x-nmos:transport:rtp.ucast" ||
                                transport == "urn:x-nmos:transport:rtp.mcast";
-    if (sender_id.empty() || !rtp_transport || 
-         // do not ignore local sender if it is on the loopback interface
-        (device_id == local_device_id && config_->get_interface_name(0) != "lo")) {
+    if (sender_id.empty() || !rtp_transport ||
+        // do not ignore local sender if it is on the loopback interface
+        (device_id == local_device_id &&
+         (config_->get_interface_name(0) != "lo" &&
+          config_->get_interface_name(1) != "lo"))) {
       continue;
     }
 
@@ -240,7 +242,7 @@ bool NmosBrowser::get_remote_sources(std::list<NmosSource>& sources) {
         << "browser:: discovered NMOS source " << source_id << " name " << name;
 
     sources.push_back({source_id, origin.unicast_address, std::move(name),
-                          origin, std::move(sdp)});
+                       origin, std::move(sdp)});
   }
 
   return true;

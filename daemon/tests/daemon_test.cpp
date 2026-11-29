@@ -466,6 +466,8 @@ BOOST_AUTO_TEST_CASE(get_config) {
   auto nmos_query_address = pt.get<std::string>("nmos_query_address");
   auto nmos_query_port = pt.get<int>("nmos_query_port");
   auto nmos_node_port = pt.get<int>("nmos_node_port");
+  auto nmos_interface_name =
+      pt.get<std::string>("nmos_interface_name");
   auto nmos_label = pt.get<std::string>("nmos_label");
   BOOST_CHECK_MESSAGE(http_port == 9999, "config as excepcted");
   // BOOST_CHECK_MESSAGE(log_severity == 5, "config as excepcted");
@@ -509,13 +511,17 @@ BOOST_AUTO_TEST_CASE(get_config) {
   BOOST_CHECK_MESSAGE(nmos_query_address == "127.0.0.3", "config as excepcted");
   BOOST_CHECK_MESSAGE(nmos_query_port == 3411, "config as excepcted");
   BOOST_CHECK_MESSAGE(nmos_node_port == 3418, "config as excepcted");
+  BOOST_CHECK_MESSAGE(nmos_interface_name == "lo",
+                      "NMOS interface defaults to first interface");
   BOOST_CHECK_MESSAGE(nmos_label == "AES67 Daemon test", "config as excepcted");
 }
 
 
 BOOST_AUTO_TEST_CASE(nmos_node_api) {
   Client cli;
-  BOOST_CHECK_EQUAL(cli.nmos_get("/x-nmos/"), "[\"node/\"]");
+  BOOST_CHECK_EQUAL(cli.nmos_get("/x-nmos/"),
+                    "[\"node/\", \"connection/\"]");
+  BOOST_CHECK_EQUAL(cli.nmos_get("/x-nmos/connection/"), "[\"v1.1/\"]");
   BOOST_CHECK_EQUAL(cli.nmos_get("/x-nmos/node/"), "[\"v1.3/\"]");
 
   auto versions = cli.nmos_get("/x-nmos/node/v1.3/");

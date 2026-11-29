@@ -131,6 +131,8 @@ std::string config_to_json(const Config& config) {
      << ",\n  \"nmos_query_address\": \"" << escape_json(config.get_nmos_query_address()) << "\""
      << ",\n  \"nmos_query_port\": " << config.get_nmos_query_port()
      << ",\n  \"nmos_node_port\": " << config.get_nmos_node_port()
+     << ",\n  \"nmos_interface_name\": \""
+     << escape_json(config.get_nmos_interface_name()) << "\""
      << ",\n  \"nmos_label\": \"" << escape_json(config.get_nmos_label()) << "\""
      << "\n}\n";
   return ss.str();
@@ -402,6 +404,9 @@ Config json_to_config_(std::istream& js, Config& config) {
         config.set_nmos_query_port(val.get_value<uint16_t>());
       } else if (key == "nmos_node_port") {
         config.set_nmos_node_port(val.get_value<uint16_t>());
+      } else if (key == "nmos_interface_name") {
+        config.set_nmos_interface_name(
+            remove_undesired_chars(val.get_value<std::string>()));
       } else if (key == "nmos_label") {
         config.set_nmos_label(
             remove_undesired_chars(val.get_value<std::string>()));

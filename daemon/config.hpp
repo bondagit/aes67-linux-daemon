@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 class Config {
  public:
@@ -75,11 +76,21 @@ class Config {
   bool get_auto_sinks_update() const { return auto_sinks_update_; };
 
   bool get_nmos_enabled() const { return nmos_enabled_; }
-  const std::string& get_nmos_registry_address() const { return nmos_registry_address_; }
+  const std::string& get_nmos_registry_address() const {
+    return nmos_registry_address_;
+  }
   uint16_t get_nmos_registry_port() const { return nmos_registry_port_; }
-  const std::string& get_nmos_query_address() const { return nmos_query_address_; }
-  uint16_t get_nmos_query_port() const { return nmos_query_port_; }  
+  const std::string& get_nmos_query_address() const {
+    return nmos_query_address_;
+  }
+  uint16_t get_nmos_query_port() const { return nmos_query_port_; }
   uint16_t get_nmos_node_port() const { return nmos_node_port_; }
+  const std::string& get_nmos_interface_name() const {
+    return nmos_interface_name_;
+  }
+  const std::vector<std::string>& get_nmos_interface_names() const {
+    return nmos_interface_names_;
+  }
   const std::string& get_nmos_label() const { return nmos_label_; }
 
   /* attributes set during init */
@@ -180,11 +191,14 @@ class Config {
   void set_driver_restart(bool restart) { driver_restart_ = restart; }
 
   void set_nmos_enabled(bool v) { nmos_enabled_ = v; }
-  void set_nmos_registry_address(std::string_view v) { nmos_registry_address_ = v; }
+  void set_nmos_registry_address(std::string_view v) {
+    nmos_registry_address_ = v;
+  }
   void set_nmos_registry_port(uint16_t v) { nmos_registry_port_ = v; }
   void set_nmos_query_port(uint16_t v) { nmos_query_port_ = v; }
   void set_nmos_query_address(std::string_view v) { nmos_query_address_ = v; }
   void set_nmos_node_port(uint16_t v) { nmos_node_port_ = v; }
+  void set_nmos_interface_name(std::string_view v) { nmos_interface_name_ = v; }
   void set_nmos_label(std::string_view v) { nmos_label_ = v; }
 
   friend bool operator!=(const Config& lhs, const Config& rhs) {
@@ -225,6 +239,7 @@ class Config {
            lhs.get_nmos_query_address() != rhs.get_nmos_query_address() ||
            lhs.get_nmos_query_port() != rhs.get_nmos_query_port() ||
            lhs.get_nmos_node_port() != rhs.get_nmos_node_port() ||
+           lhs.get_nmos_interface_name() != rhs.get_nmos_interface_name() ||
            lhs.get_nmos_label() != rhs.get_nmos_label();
   };
   friend bool operator==(const Config& lhs, const Config& rhs) {
@@ -272,6 +287,8 @@ class Config {
   std::string nmos_query_address_;
   uint16_t nmos_query_port_{8010};
   uint16_t nmos_node_port_{3212};
+  std::string nmos_interface_name_;
+  std::vector<std::string> nmos_interface_names_;
   std::string nmos_label_{"AES67 Daemon"};
 
   /* set during init */

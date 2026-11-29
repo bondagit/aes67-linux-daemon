@@ -228,6 +228,7 @@ Example
       "nmos_query_address": "127.0.0.1",
       "nmos_query_port": 3211,
       "nmos_node_port": 3212,
+      "nmos_interface_name": "eth0",
       "nmos_label": "AES67 Daemon"
     }
 
@@ -367,7 +368,13 @@ where:
 
 > **nmos\_node\_port**
 > JSON number specifying the port of the local NMOS node.
-> The NMOS node binds to any network interface on this port.
+> The NMOS node binds to the NMOS interface on this port.
+
+> **nmos\_interface\_name**
+> JSON string specifying the network interface(s) used for the NMOS Node API.
+> Multiple interfaces may be comma-separated. The Node API listens on and
+> advertises each interface. If omitted or empty, the first interface in
+> `interface_name` is used.
 
 > **nmos\_label**
 > JSON string specifying the NMOS label.

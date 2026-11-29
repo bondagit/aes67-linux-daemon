@@ -112,8 +112,8 @@ std::shared_ptr<Config> Config::parse(const std::string& filename,
   boost::split(config.interfaces_, config.interface_name_,
                boost::is_any_of(","), boost::token_compress_on);
 
-  if (config.interfaces_.empty()) {
-    std::cerr << "No interface specified in config file" << std::endl;
+  if (config.interfaces_.empty() || config.interfaces_[0].empty()) {
+    std::cerr << "No interface(s) specified in config file" << std::endl;
     return nullptr;
   }
 
@@ -140,6 +140,16 @@ std::shared_ptr<Config> Config::parse(const std::string& filename,
     std::cerr << "Cannot retrieve IPv4 address for interface "
               << config.interfaces_[0] << std::endl;
   }
+
+  boost::algorithm::erase_all(config.nmos_interface_name_, " ");
+  boost::split(config.nmos_interface_names_, config.nmos_interface_name_,
+               boost::is_any_of(","), boost::token_compress_on);
+  if (config.nmos_interface_names_.empty() ||
+      config.nmos_interface_names_[0].empty()) {
+    config.nmos_interface_name_ = config.interfaces_.front();
+    config.nmos_interface_names_ = {config.nmos_interface_name_};
+  }
+
   config.ip_addr_ = ip_addr;
   config.ip_str_ = ip_str;
 
@@ -189,6 +199,7 @@ bool Config::save(const Config& config) {
         get_nmos_query_address() != config.get_nmos_query_address() ||
         get_nmos_query_port() != config.get_nmos_query_port() ||
         get_nmos_node_port() != config.get_nmos_node_port() ||
+        get_nmos_interface_name() != config.get_nmos_interface_name() ||
         get_nmos_label() != config.get_nmos_label();
 
     if (!daemon_restart_)

@@ -121,7 +121,7 @@ class NmosManager {
       : session_manager_(session_manager), config_(config) {}
 
   // ---- IS-04 ----
-  void setup_node_api();
+  void setup_node_api(httplib::Server& server);
   void rebuild_device_json_locked();
 
   std::string make_resource_uuid(const std::string& type, uint8_t id) const;
@@ -145,7 +145,7 @@ class NmosManager {
                                   const std::string& transport = "") const;
 
   // ---- IS-05 ----
-  void setup_connection_api();
+  void setup_connection_api(httplib::Server& server);
 
   std::vector<SenderTp> build_sender_tp(const StreamSource& src) const;
   std::vector<ReceiverTp> build_receiver_tp_from_sdp(
@@ -209,7 +209,7 @@ class NmosManager {
   bool on_sink_removed(uint8_t id, const std::string& name);
 
   bool registration_worker();
-  bool server_worker();
+  bool server_worker(httplib::Server* server, const std::string& ip);
 
   // ---- Members ----
   std::shared_ptr<SessionManager> session_manager_;
@@ -218,6 +218,9 @@ class NmosManager {
   std::string node_id_;
   std::string device_id_;
   std::string node_json_;
+  std::string nmos_node_ip_;
+  std::vector<std::string> nmos_node_ips_;
+  std::vector<std::unique_ptr<httplib::Server>> node_api_servers_;
 
   mutable std::shared_mutex resources_mutex_;
   std::map<uint8_t, SenderResources> senders_;
@@ -233,10 +236,9 @@ class NmosManager {
   std::map<uint8_t, std::string>
       preserved_active_sender_ids_;  // guarded by resources_mutex_
 
-  httplib::Server node_api_svr_;
   std::atomic_bool running_{false};
   std::future<bool> reg_res_;
-  std::future<bool> svr_res_;
+  std::vector<std::future<bool>> svr_res_;
 
   std::mutex events_mutex_;
   std::condition_variable events_cv_;
