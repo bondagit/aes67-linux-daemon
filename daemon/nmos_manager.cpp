@@ -7,10 +7,14 @@
 //
 
 #include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -47,6 +51,77 @@ static std::string get_system_hostname() {
     return buf;
   }
   return "localhost";
+}
+
+static bool get_registry_route_source_ip(
+    const std::string& registry_address,
+    uint16_t registry_port,
+    const std::vector<std::string>& nmos_node_ips,
+    std::string& source_ip,
+    std::string& error) {
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  hints.ai_protocol = IPPROTO_UDP;
+
+  addrinfo* resolved = nullptr;
+  const std::string service = std::to_string(registry_port);
+  const int resolve_error =
+      getaddrinfo(registry_address.c_str(), service.c_str(), &hints, &resolved);
+  if (resolve_error != 0) {
+    error = gai_strerror(resolve_error);
+    return false;
+  }
+
+  std::string routed_source_ip;
+  int last_socket_error = 0;
+  for (const addrinfo* address = resolved; address; address = address->ai_next) {
+    const int fd = socket(address->ai_family, address->ai_socktype,
+                          address->ai_protocol);
+    if (fd < 0) {
+      last_socket_error = errno;
+      continue;
+    }
+
+    // Connecting a UDP socket selects the kernel route without sending data.
+    if (connect(fd, address->ai_addr,
+                static_cast<socklen_t>(address->ai_addrlen)) == 0) {
+      sockaddr_in local_address{};
+      socklen_t local_address_length = sizeof(local_address);
+      if (getsockname(fd, reinterpret_cast<sockaddr*>(&local_address),
+                      &local_address_length) == 0) {
+        char ip[INET_ADDRSTRLEN]{};
+        if (inet_ntop(AF_INET, &local_address.sin_addr, ip, sizeof(ip))) {
+          routed_source_ip = ip;
+          if (std::find(nmos_node_ips.begin(), nmos_node_ips.end(),
+                        routed_source_ip) != nmos_node_ips.end()) {
+            source_ip = routed_source_ip;
+            close(fd);
+            freeaddrinfo(resolved);
+            return true;
+          }
+        } else {
+          last_socket_error = errno;
+        }
+      } else {
+        last_socket_error = errno;
+      }
+    } else {
+      last_socket_error = errno;
+    }
+    close(fd);
+  }
+  freeaddrinfo(resolved);
+
+  if (!routed_source_ip.empty()) {
+    error = "route to registry selects source IP " + routed_source_ip +
+            ", which is not among the configured NMOS listener addresses";
+  } else if (last_socket_error != 0) {
+    error = std::strerror(last_socket_error);
+  } else {
+    error = "no IPv4 route to registry address";
+  }
+  return false;
 }
 
 // Build NMOS label: "<hostname> ALSA <first>-<last>" using 1-indexed channel
@@ -178,7 +253,17 @@ bool NmosManager::init() {
     BOOST_LOG_TRIVIAL(error) << "NmosManager:: no NMOS interfaces configured";
     return false;
   }
-  nmos_node_ip_ = nmos_node_ips_.front();
+  std::string route_error;
+  if (!get_registry_route_source_ip(
+          config_->get_nmos_registry_address(),
+          config_->get_nmos_registry_port(), nmos_node_ips_, nmos_node_ip_,
+          route_error)) {
+    BOOST_LOG_TRIVIAL(error)
+        << "NmosManager:: cannot select an NMOS href address for registry "
+        << config_->get_nmos_registry_address() << ": " << route_error
+        << "; configure nmos_interface_name to include the routed interface";
+    return false;
+  }
   BOOST_LOG_TRIVIAL(info) << "NmosManager:: NMOS Node href IP = "
                           << nmos_node_ip_;
 
