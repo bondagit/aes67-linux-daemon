@@ -188,7 +188,8 @@ static std::string make_channels_json(const std::vector<uint8_t>& map) {
 
 static void set_nmos_headers(Response& res) {
   res.set_header("Access-Control-Allow-Origin", "*");
-  res.set_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+  res.set_header("Access-Control-Allow-Methods",
+                 "GET, HEAD, POST, PUT, PATCH, OPTIONS");
   res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept");
   res.set_header("Cache-Control", "no-cache, no-store");
 }
@@ -203,6 +204,14 @@ static void nmos_not_found(Response& res) {
   res.status = 404;
   res.set_content(R"({"code": 404, "error": "Not Found", "debug": ""})",
                   "application/json");
+}
+
+static void nmos_not_implemented(Response& res) {
+  set_nmos_headers(res);
+  res.status = 501;
+  res.set_content(
+      R"({"code": 501, "error": "Not Implemented", "debug": ""})",
+      "application/json");
 }
 
 // ---------------------------------------------------------------------------
@@ -659,6 +668,10 @@ void NmosManager::setup_node_api(httplib::Server& server) {
           << res.status << " " << res.body;
     }
   });
+  server.set_error_handler([](const Request&, Response& res) {
+    if (res.status == 404)
+      nmos_not_found(res);
+  });
   // CORS preflight
   server.Options(R"(.*)", [](const Request&, Response& res) {
     set_nmos_headers(res);
@@ -849,6 +862,23 @@ void NmosManager::setup_node_api(httplib::Server& server) {
                  }
                }
                nmos_not_found(res);
+             });
+  server.Put(R"(/x-nmos/node/v1.3/receivers/([^/]+)/target/?)",
+             [this](const Request& req, Response& res) {
+               const std::string& uuid = req.matches[1];
+               {
+                 std::shared_lock lock(resources_mutex_);
+                 const bool found = std::any_of(
+                     receivers_.begin(), receivers_.end(),
+                     [&uuid](const auto& entry) {
+                       return entry.second.receiver_id == uuid;
+                     });
+                 if (!found) {
+                   nmos_not_found(res);
+                   return;
+                 }
+               }
+               nmos_not_implemented(res);
              });
 }
 

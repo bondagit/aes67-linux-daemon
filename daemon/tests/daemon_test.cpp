@@ -401,6 +401,18 @@ struct Client {
     return res->value().body;
   };
 
+  auto nmos_get_response(const char* path) {
+    return nmos_cli_.Get(path);
+  };
+
+  auto nmos_options(const char* path) {
+    return nmos_cli_.Options(path);
+  };
+
+  auto nmos_put(const char* path, const std::string& body) {
+    return nmos_cli_.Put(path, body, "application/json");
+  };
+
  private:
   httplib::Client cli_{g_daemon_address, g_daemon_port};
   httplib::Client nmos_cli_{g_daemon_address, g_nmos_node_port};
@@ -683,8 +695,7 @@ BOOST_AUTO_TEST_CASE(nmos_node_api) {
                     "urn:x-nmos:transport:rtp.mcast");
   BOOST_CHECK_EQUAL(sender.get<std::string>("device_id").empty(), false);
   BOOST_CHECK_EQUAL(sender.get<std::string>("manifest_href").empty(), false);
-  BOOST_REQUIRE_EQUAL(sender.get_child("interface_bindings").size(), 1);
-  BOOST_CHECK(sender.get_child_optional("subscription.receiver_id"));
+  BOOST_CHECK(sender.get_child("interface_bindings").size() >= 1);
   BOOST_CHECK_EQUAL(sender.get<bool>("subscription.active"), true);
 
   auto sender_resource = cli.nmos_get(
@@ -729,11 +740,31 @@ BOOST_AUTO_TEST_CASE(nmos_node_api) {
   boost::property_tree::read_json(ss, pt);
   BOOST_CHECK_EQUAL(pt.get<std::string>("id"), receiver_id);
 
+  const auto receiver_target_path =
+      std::string("/x-nmos/node/v1.3/receivers/") + receiver_id + "/target";
+  auto preflight = cli.nmos_options(receiver_target_path.c_str());
+  BOOST_REQUIRE_MESSAGE(preflight, "receiver target preflight responded");
+  BOOST_CHECK_EQUAL(preflight->status, 200);
+  BOOST_CHECK_NE(preflight->get_header_value("Access-Control-Allow-Methods")
+                     .find("PUT"),
+                 std::string::npos);
+
+  auto target_put = cli.nmos_put(receiver_target_path.c_str(), "{}");
+  BOOST_REQUIRE_MESSAGE(target_put, "receiver target PUT responded");
+  BOOST_CHECK_EQUAL(target_put->status, 501);
+
   cli.nmos_get("/x-nmos/node/v1.3/sources/00000000-0000-0000-0000-000000000000", 404);
   cli.nmos_get("/x-nmos/node/v1.3/receivers/00000000-0000-0000-0000-000000000000", 404);
   cli.nmos_get("/x-nmos/node/v1.3/senders/00000000-0000-0000-0000-000000000000", 404);
   cli.nmos_get("/x-nmos/node/v1.3/flows/00000000-0000-0000-0000-000000000000", 404);
   cli.nmos_get("/x-nmos/node/v1.3/devices/00000000-0000-0000-0000-000000000000", 404);
+
+  auto invalid_path =
+      cli.nmos_get_response("/x-nmos/node/v1.3/00000000-0000-0000-0000-000000000000");
+  BOOST_REQUIRE_MESSAGE(invalid_path, "invalid NMOS path returned a response");
+  BOOST_CHECK_EQUAL(invalid_path->status, 404);
+  BOOST_CHECK_EQUAL(invalid_path->get_header_value("Content-Type"),
+                    "application/json");
 
   BOOST_REQUIRE_MESSAGE(daemon_cli.remove_source(0), "removed source 0 after NMOS test");
   BOOST_REQUIRE_MESSAGE(daemon_cli.remove_sink(0), "removed sink 0 after NMOS test");

@@ -80,8 +80,7 @@ class RtspSession : public std::enable_shared_from_this<RtspSession> {
 
 class RtspServer {
  public:
-  constexpr static uint8_t session_num_max{(SessionManager::stream_id_max + 1) *
-                                           2};
+  constexpr static uint8_t session_num_max{128};  // max number of concurrent sessions
 
   RtspServer() = delete;
   explicit RtspServer(std::shared_ptr<SessionManager> session_manager,
