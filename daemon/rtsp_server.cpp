@@ -170,7 +170,7 @@ void RtspSession::build_response(const std::string& url) {
   }
   const auto& path = std::get<4>(res);
   auto base_path = std::string("/by-name/") + config_->get_node_id() + " ";
-  uint8_t id = SessionManager::stream_id_max + 1;
+  uint8_t id = SessionManager::source_stream_id_max + 1;
   if (path.rfind(base_path) != std::string::npos) {
     /* extract the source name from path and retrive the id */
     id = session_manager_->get_source_id(path.substr(base_path.length()));
@@ -178,11 +178,10 @@ void RtspSession::build_response(const std::string& url) {
     try {
       id = (uint8_t)stoi(path.substr(7));
     } catch (...) {
-      id = SessionManager::stream_id_max + 1;
-      ;
+      id = SessionManager::source_stream_id_max + 1;
     }
   }
-  if (id != (SessionManager::stream_id_max + 1)) {
+  if (id != (SessionManager::source_stream_id_max + 1)) {
     std::string sdp;
     if (!session_manager_->get_source_sdp(id, sdp)) {
       std::stringstream ss;

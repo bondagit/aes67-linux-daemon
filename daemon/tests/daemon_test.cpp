@@ -39,6 +39,9 @@ namespace process = boost::process::v1;
 #include <set>
 #include <optional>
 
+#include "RTP_stream_defs.h"
+#include "RTP_stream_info.h"
+
 #define BOOST_TEST_MODULE DaemonTest
 #include <boost/test/included/unit_test.hpp>
 
@@ -53,7 +56,9 @@ constexpr static const char g_sap_address[] = "224.2.127.254";
 constexpr static uint16_t g_sap_port = 9875;
 constexpr static uint16_t g_udp_size = 1024;
 constexpr static uint16_t g_sap_header_len = 24;
-constexpr static uint16_t g_stream_num_max = 64;
+constexpr static uint16_t g_source_num_max = MAX_SOURCE_STREAMS;
+constexpr static uint16_t g_sink_num_max = MAX_SINK_STREAMS;
+constexpr static uint16_t g_channels_num_max = MAX_CHANNELS_BY_RTP_STREAM;
 
 using namespace process;
 using namespace boost::asio::ip;
@@ -328,7 +333,7 @@ struct Client {
   void sap_wait_all_deletions() {
     char data[g_udp_size];
     std::set<uint8_t> ids;
-    while (ids.size() < g_stream_num_max) {
+    while (ids.size() < g_source_num_max) {
       auto len = socket_.receive(boost::asio::buffer(data, g_udp_size));
       if (len <= g_sap_header_len) {
         continue;
@@ -338,7 +343,7 @@ struct Client {
         // o=- 56 0 IN IP4 127.0.0.1
         ids.insert(std::atoi(sap_sdp_.c_str() + 3));
         BOOST_TEST_MESSAGE("waiting deletion for " +
-                           std::to_string(g_stream_num_max - ids.size()) +
+                           std::to_string(g_source_num_max - ids.size()) +
                            " sources");
       }
     }
@@ -843,8 +848,8 @@ BOOST_AUTO_TEST_CASE(set_ptp_config) {
 
 BOOST_AUTO_TEST_CASE(add_invalid_source) {
   Client cli;
-  BOOST_REQUIRE_MESSAGE(!cli.add_source(g_stream_num_max),
-                        "not added source " + std::to_string(g_stream_num_max));
+  BOOST_REQUIRE_MESSAGE(!cli.add_source(g_source_num_max),
+                        "not added source " + std::to_string(g_source_num_max));
   BOOST_REQUIRE_MESSAGE(!cli.add_source(-1), "not added source -1");
 }
 
@@ -853,16 +858,16 @@ BOOST_AUTO_TEST_CASE(add_invalid_source_map) {
   BOOST_REQUIRE_MESSAGE(!cli.add_source(0, 0),
                         "not added source " + std::to_string(0));
   BOOST_REQUIRE_MESSAGE(!cli.add_source(0, 0), "not added source 0");
-  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_stream_num_max + 1),
+  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_channels_num_max + 1),
                         "not added source " + std::to_string(0));
-  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_stream_num_max + 1), "not added source 0");
+  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_channels_num_max + 1), "not added source 0");
 }
 
 BOOST_AUTO_TEST_CASE(remove_invalid_source) {
   Client cli;
   BOOST_REQUIRE_MESSAGE(
-      !cli.remove_source(g_stream_num_max),
-      "not removed source " + std::to_string(g_stream_num_max));
+      !cli.remove_source(g_source_num_max),
+      "not removed source " + std::to_string(g_source_num_max));
   BOOST_REQUIRE_MESSAGE(!cli.remove_source(-1), "not removed source -1");
 }
 
@@ -1014,7 +1019,7 @@ BOOST_AUTO_TEST_CASE(sink_check_status) {
 
 BOOST_AUTO_TEST_CASE(add_remove_all_sources) {
   Client cli;
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_source(id),
                           std::string("added source ") + std::to_string(id));
   }
@@ -1029,7 +1034,7 @@ BOOST_AUTO_TEST_CASE(add_remove_all_sources) {
                           "returned source " + std::to_string(id));
     ++id;
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_source(id),
                           std::string("removed source ") + std::to_string(id));
   }
@@ -1037,7 +1042,7 @@ BOOST_AUTO_TEST_CASE(add_remove_all_sources) {
 
 BOOST_AUTO_TEST_CASE(add_remove_all_sinks) {
   Client cli;
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_sink_sdp(id),
                           std::string("added sink ") + std::to_string(id));
   }
@@ -1052,7 +1057,7 @@ BOOST_AUTO_TEST_CASE(add_remove_all_sinks) {
                           "returned sink " + std::to_string(id));
     ++id;
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_sink(id),
                           std::string("removed sink ") + std::to_string(id));
   }
@@ -1060,11 +1065,11 @@ BOOST_AUTO_TEST_CASE(add_remove_all_sinks) {
 
 BOOST_AUTO_TEST_CASE(add_remove_check_all) {
   Client cli;
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_source(id),
                           std::string("added source ") + std::to_string(id));
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_sink_sdp(id),
                           std::string("added sink ") + std::to_string(id));
   }
@@ -1085,11 +1090,11 @@ BOOST_AUTO_TEST_CASE(add_remove_check_all) {
                           "returned sink " + std::to_string(id));
     ++id;
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_source(id),
                           std::string("removed source ") + std::to_string(id));
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_sink(id),
                           std::string("removed sink ") + std::to_string(id));
   }
@@ -1097,19 +1102,19 @@ BOOST_AUTO_TEST_CASE(add_remove_check_all) {
 
 BOOST_AUTO_TEST_CASE(add_remove_update_check_all) {
   Client cli;
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_source(id),
                           std::string("added source ") + std::to_string(id));
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.update_source(id),
                           std::string("updated source ") + std::to_string(id));
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_sink_sdp(id),
                           std::string("added sink ") + std::to_string(id));
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_sink_url(id),
                           std::string("updated sink ") + std::to_string(id));
   }
@@ -1130,11 +1135,11 @@ BOOST_AUTO_TEST_CASE(add_remove_update_check_all) {
                           "returned sink " + std::to_string(id));
     ++id;
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_source(id),
                           std::string("removed source ") + std::to_string(id));
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_sink(id),
                           std::string("removed sink ") + std::to_string(id));
   }
@@ -1142,11 +1147,11 @@ BOOST_AUTO_TEST_CASE(add_remove_update_check_all) {
 
 BOOST_AUTO_TEST_CASE(add_remove_check_sap_browser_all) {
   Client cli;
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_source(id),
                           std::string("added source ") + std::to_string(id));
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     auto sdp = cli.get_source_sdp(id);
     BOOST_REQUIRE_MESSAGE(sdp.first,
                           std::string("got source sdp ") + std::to_string(id));
@@ -1161,13 +1166,13 @@ BOOST_AUTO_TEST_CASE(add_remove_check_sap_browser_all) {
     std::stringstream ss(json.second);
     boost::property_tree::read_json(ss, pt);
     // BOOST_TEST_MESSAGE(std::to_string(pt.get_child("remote_sources").size()));
-  } while (pt.get_child("remote_sources").size() != g_stream_num_max &&
+  } while (pt.get_child("remote_sources").size() != g_source_num_max &&
            retry--);
   BOOST_REQUIRE_MESSAGE(
-      pt.get_child("remote_sources").size() == g_stream_num_max,
+      pt.get_child("remote_sources").size() == g_source_num_max,
       "found " + std::to_string(pt.get_child("remote_sources").size()) +
           " remote sap sources");
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_sink_sdp(id),
                           std::string("added sink ") + std::to_string(id));
   }
@@ -1187,7 +1192,7 @@ BOOST_AUTO_TEST_CASE(add_remove_check_sap_browser_all) {
                           "returned sink " + std::to_string(id));
     ++id;
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_source(id),
                           std::string("removed source ") + std::to_string(id));
   }
@@ -1203,7 +1208,7 @@ BOOST_AUTO_TEST_CASE(add_remove_check_sap_browser_all) {
   } while (pt.get_child("remote_sources").size() > 0 && retry--);
   BOOST_REQUIRE_MESSAGE(pt.get_child("remote_sources").size() == 0,
                         "no remote sap sources");
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_sink(id),
                           std::string("removed sink ") + std::to_string(id));
   }
@@ -1212,13 +1217,13 @@ BOOST_AUTO_TEST_CASE(add_remove_check_sap_browser_all) {
 #ifdef _USE_AVAHI_
 BOOST_AUTO_TEST_CASE(add_remove_check_mdns_browser_all) {
   Client cli;
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_source(id),
                           std::string("added source ") + std::to_string(id));
   }
-  BOOST_REQUIRE_MESSAGE(cli.wait_for_remote_mdns_sources(g_stream_num_max),
+  BOOST_REQUIRE_MESSAGE(cli.wait_for_remote_mdns_sources(g_source_num_max),
                         "remote mdns sources found");
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_sink_sdp(id),
                           std::string("added sink ") + std::to_string(id));
   }
@@ -1239,13 +1244,13 @@ BOOST_AUTO_TEST_CASE(add_remove_check_mdns_browser_all) {
                           "returned sink " + std::to_string(id));
     ++id;
   }
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_source(id),
                           std::string("removed source ") + std::to_string(id));
   }
   BOOST_REQUIRE_MESSAGE(cli.wait_for_remote_mdns_sources(0),
                         "no remote mdns sources found");
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_sink_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_sink(id),
                           std::string("removed sink ") + std::to_string(id));
   }
@@ -1253,12 +1258,12 @@ BOOST_AUTO_TEST_CASE(add_remove_check_mdns_browser_all) {
 
 BOOST_AUTO_TEST_CASE(add_remove_check_mdns_browser_update_all) {
   Client cli;
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.add_source(id),
                           std::string("added source ") + std::to_string(id));
   }
-  std::vector<std::string> sdps{g_stream_num_max};
-  for (int id = 0; id < g_stream_num_max; id++) {
+  std::vector<std::string> sdps{g_source_num_max};
+  for (int id = 0; id < g_source_num_max; id++) {
     auto sdp = cli.get_source_sdp(id);
     BOOST_REQUIRE_MESSAGE(sdp.first, "got source sdp id " + std::to_string(id));
     sdps[id] = sdp.second;
@@ -1272,16 +1277,16 @@ BOOST_AUTO_TEST_CASE(add_remove_check_mdns_browser_update_all) {
     boost::property_tree::ptree pt;
     boost::property_tree::read_json(ss, pt);
     found = 0;
-    for (int id = 0; id < g_stream_num_max; id++) {
+    for (int id = 0; id < g_source_num_max; id++) {
       BOOST_FOREACH (auto const& v, pt.get_child("remote_sources")) {
         if (v.second.get<std::string>("sdp") == sdps[id]) {
           found++;
         }
       }
     }
-  } while (retry-- && found < g_stream_num_max);
+  } while (retry-- && found < g_source_num_max);
   BOOST_REQUIRE_MESSAGE(retry > 0, "all remote mdns source updated");
-  for (int id = 0; id < g_stream_num_max; id++) {
+  for (int id = 0; id < g_source_num_max; id++) {
     BOOST_REQUIRE_MESSAGE(cli.remove_source(id),
                           std::string("removed source ") + std::to_string(id));
   }

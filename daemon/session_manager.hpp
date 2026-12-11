@@ -103,7 +103,8 @@ struct StreamInfo {
 
 class SessionManager {
  public:
-  static uint8_t stream_id_max;
+  static uint8_t source_stream_id_max;
+  static uint8_t sink_stream_id_max;
 
   static std::shared_ptr<SessionManager> create(
       std::shared_ptr<DriverManager> driver,
@@ -118,9 +119,12 @@ class SessionManager {
   bool init() {
     if (!running_) {
       // we only have 32 streams in case of st2022-7, otherwise we have 64
-      stream_id_max = config_->get_interface_num() > 1
-                          ? MAX_CHANNELS_BY_RTP_STREAM / 2 - 1
-                          : MAX_CHANNELS_BY_RTP_STREAM - 1;
+      source_stream_id_max = config_->get_interface_num() > 1
+                                  ? MAX_SOURCE_STREAMS / 2 - 1
+                                  : MAX_SOURCE_STREAMS - 1;
+      sink_stream_id_max = config_->get_interface_num() > 1
+                                ? MAX_SINK_STREAMS / 2 - 1
+                                : MAX_SINK_STREAMS - 1;
       running_ = true;
       g_session_version = std::chrono::system_clock::now().time_since_epoch() /
                           std::chrono::seconds(1);

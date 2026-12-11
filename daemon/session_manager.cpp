@@ -39,7 +39,8 @@
 #include "session_manager.hpp"
 #include "interface.hpp"
 
-uint8_t SessionManager::stream_id_max = 0;
+uint8_t SessionManager::source_stream_id_max = 0;
+uint8_t SessionManager::sink_stream_id_max = 0;
 
 static uint8_t get_codec_word_length(std::string_view codec) {
   if (codec == "L16") {
@@ -479,7 +480,7 @@ bool SessionManager::save_status() const {
 
 uint8_t SessionManager::get_source_id(const std::string& name) const {
   const auto it = source_names_.find(name);
-  return it != source_names_.end() ? it->second : (stream_id_max + 1);
+  return it != source_names_.end() ? it->second : (source_stream_id_max + 1);
 }
 
 void SessionManager::add_ptp_status_observer(const PtpStatusObserver& cb) {
@@ -547,16 +548,16 @@ void SessionManager::on_remove_source(const StreamInfo& info) {
 }
 
 std::error_code SessionManager::add_source(const StreamSource& source) {
-  if (source.id > stream_id_max) {
+  if (source.id > source_stream_id_max) {
     BOOST_LOG_TRIVIAL(error) << "session_manager:: source id "
                              << std::to_string(source.id) << " is not valid";
     return DaemonErrc::invalid_stream_id;
   }
 
   if (source.map.empty() ||
-      source.map.size() > static_cast<size_t>(stream_id_max) + 1) {
-    BOOST_LOG_TRIVIAL(error) << "session_manager:: source map size"
-                             << source.map.size() << " is not valid";
+      source.map.size() > MAX_CHANNELS_BY_RTP_STREAM) {
+    BOOST_LOG_TRIVIAL(error) << "session_manager:: source map size for source id "
+                             << std::to_string(source.id) << " is not valid";
     return DaemonErrc::invalid_map_size;
   }
 
@@ -846,7 +847,7 @@ std::error_code SessionManager::get_source_sdp(uint32_t id,
 }
 
 std::error_code SessionManager::remove_source(uint32_t id) {
-  if (id > stream_id_max) {
+  if (id > source_stream_id_max) {
     BOOST_LOG_TRIVIAL(error) << "session_manager:: source id "
                              << std::to_string(id) << " is not valid";
     return DaemonErrc::invalid_stream_id;
@@ -879,7 +880,7 @@ std::error_code SessionManager::remove_source(uint32_t id) {
 
 uint8_t SessionManager::get_sink_id(const std::string& name) const {
   const auto it = sink_names_.find(name);
-  return it != sink_names_.end() ? it->second : (stream_id_max + 1);
+  return it != sink_names_.end() ? it->second : (sink_stream_id_max + 1);
 }
 
 void SessionManager::on_add_sink(const StreamSink& sink,
@@ -916,16 +917,16 @@ void SessionManager::on_remove_sink(const StreamInfo& info) {
 }
 
 std::error_code SessionManager::add_sink(const StreamSink& sink) {
-  if (sink.id > stream_id_max) {
+  if (sink.id > sink_stream_id_max) {
     BOOST_LOG_TRIVIAL(error) << "session_manager:: sink id "
                              << std::to_string(sink.id) << " is not valid";
     return DaemonErrc::invalid_stream_id;
   }
 
   if (sink.map.empty() ||
-      sink.map.size() > static_cast<size_t>(stream_id_max) + 1) {
-    BOOST_LOG_TRIVIAL(error) << "session_manager:: invalid map size for sink "
-                             << sink.name;
+      sink.map.size() > MAX_CHANNELS_BY_RTP_STREAM) {
+    BOOST_LOG_TRIVIAL(error) << "session_manager:: sink map size for sink id "
+                             << std::to_string(sink.id) << " is not valid";
     return DaemonErrc::invalid_map_size;
   }
 
@@ -1110,7 +1111,7 @@ std::error_code SessionManager::add_sink(const StreamSink& sink) {
 }
 
 std::error_code SessionManager::remove_sink(uint32_t id) {
-  if (id > stream_id_max) {
+  if (id > sink_stream_id_max) {
     BOOST_LOG_TRIVIAL(error) << "session_manager:: sink id "
                              << std::to_string(id) << " is not valid";
     return DaemonErrc::stream_id_in_use;
@@ -1140,7 +1141,7 @@ std::error_code SessionManager::remove_sink(uint32_t id) {
 std::error_code SessionManager::get_sink_status(
     uint32_t id,
     SinkStreamStatus& sink_status) const {
-  if (id > stream_id_max) {
+  if (id > sink_stream_id_max) {
     BOOST_LOG_TRIVIAL(error) << "session_manager:: sink id "
                              << std::to_string(id) << " is not valid";
     return DaemonErrc::invalid_stream_id;

@@ -23,6 +23,7 @@
 #include <boost/asio.hpp>
 #include <mutex>
 
+#include "RTP_stream_defs.h"
 #include "RTP_stream_info.h"
 #include "audio_streamer_clock_PTP_defs.h"
 #include "driver_handler.hpp"
