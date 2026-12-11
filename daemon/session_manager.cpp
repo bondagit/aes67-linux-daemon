@@ -553,6 +553,13 @@ std::error_code SessionManager::add_source(const StreamSource& source) {
     return DaemonErrc::invalid_stream_id;
   }
 
+  if (source.map.empty() ||
+      source.map.size() > static_cast<size_t>(stream_id_max) + 1) {
+    BOOST_LOG_TRIVIAL(error) << "session_manager:: source map size"
+                             << source.map.size() << " is not valid";
+    return DaemonErrc::invalid_map_size;
+  }
+
   StreamInfo info;
   memset(&info.stream[0], 0, sizeof info.stream[0]);
   info.stream[0].m_bSource = 1;  // source
@@ -913,6 +920,13 @@ std::error_code SessionManager::add_sink(const StreamSink& sink) {
     BOOST_LOG_TRIVIAL(error) << "session_manager:: sink id "
                              << std::to_string(sink.id) << " is not valid";
     return DaemonErrc::invalid_stream_id;
+  }
+
+  if (sink.map.empty() ||
+      sink.map.size() > static_cast<size_t>(stream_id_max) + 1) {
+    BOOST_LOG_TRIVIAL(error) << "session_manager:: invalid map size for sink "
+                             << sink.name;
+    return DaemonErrc::invalid_map_size;
   }
 
   StreamInfo info;

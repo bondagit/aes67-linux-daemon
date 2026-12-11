@@ -61,7 +61,8 @@ enum class DaemonErrc {
   send_k2u_failed = 62,       // daemon failed to send event response to driver
   receive_u2k_failed = 63,    // daemon failed to receive response from driver
   receive_k2u_failed = 64,    // daemon failed to receive event from driver
-  invalid_driver_response = 65  // unexpected driver command response code
+  invalid_driver_response = 65,  // unexpected driver command response code
+  invalid_map_size = 66          // daemon invalid map size
 };
 
 namespace std {

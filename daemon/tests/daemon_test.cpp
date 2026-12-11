@@ -155,7 +155,7 @@ struct Client {
     return {res->status == 200, res->body};
   }
 
-  bool add_source(int id) {
+  bool add_source(int id, int map_size = -1) {
     std::string json = R"(
 {
   "enabled": true,
@@ -172,6 +172,17 @@ struct Client {
 }
     )";
 
+    if (map_size >= 0) {
+      std::string map = "[ ";
+      for (int i = 0; i < map_size; ++i) {
+        map += std::to_string(i);
+        if (i < map_size - 1) {
+          map += ", ";
+        }
+      }
+      map += " ]";
+      boost::replace_first(json, "[ 0, 1 ]", map);
+    }
     boost::replace_first(json, "ALSA", "ALSA " + std::to_string(id));
     std::string url = std::string("/api/source/") + std::to_string(id);
     auto res = cli_.Put(url.c_str(), json, "application/json");
@@ -835,6 +846,16 @@ BOOST_AUTO_TEST_CASE(add_invalid_source) {
   BOOST_REQUIRE_MESSAGE(!cli.add_source(g_stream_num_max),
                         "not added source " + std::to_string(g_stream_num_max));
   BOOST_REQUIRE_MESSAGE(!cli.add_source(-1), "not added source -1");
+}
+
+BOOST_AUTO_TEST_CASE(add_invalid_source_map) {
+  Client cli;
+  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, 0),
+                        "not added source " + std::to_string(0));
+  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, 0), "not added source 0");
+  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_stream_num_max),
+                        "not added source " + std::to_string(0));
+  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_stream_num_max), "not added source 0");
 }
 
 BOOST_AUTO_TEST_CASE(remove_invalid_source) {

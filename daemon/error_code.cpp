@@ -123,6 +123,8 @@ std::string DaemonErrCategory::message(int ev) const {
       return "not enough samples buffered, retry later";
     case DaemonErrc::streamer_not_running:
       return "not running, check PTP lock";
+    case DaemonErrc::invalid_map_size:
+      return "invalid map size";
     default:
       return "(unrecognized daemon error)";
   }
