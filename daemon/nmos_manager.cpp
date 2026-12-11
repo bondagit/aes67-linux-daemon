@@ -7,28 +7,26 @@
 //
 
 #include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cerrno>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <thread>
 
-#include <boost/property_tree/json_parser.hpp>
+#define BOOST_BIND_GLOBAL_PLACEHOLDERS
 #include <boost/property_tree/ptree.hpp>
-#include <boost/version.hpp>
-#if BOOST_VERSION >= 106700
-#  include <boost/uuid/name_generator_sha1.hpp>
-#else
-#  include <boost/uuid/name_generator.hpp>
-#endif
-#include <boost/uuid/string_generator.hpp>
-#include <boost/uuid/uuid.hpp>
-#include <boost/uuid/uuid_io.hpp>
+#include <boost/property_tree/json_parser.hpp>
 
 #include "log.hpp"
 #include "nmos_manager.hpp"
 #include "interface.hpp"
+#include "utils.hpp"
 
 using namespace httplib;
 
@@ -41,7 +39,8 @@ using namespace httplib;
 static std::string colon_to_dash_mac(const std::string& mac) {
   std::string out = mac;
   for (char& c : out)
-    if (c == ':') c = '-';
+    if (c == ':')
+      c = '-';
   return out;
 }
 
@@ -54,35 +53,98 @@ static std::string get_system_hostname() {
   return "localhost";
 }
 
-// Build NMOS label: "<hostname> ALSA <first>-<last>" using 1-indexed channel numbers.
-static std::string make_nmos_label(const std::vector<uint8_t>& map) {
-  std::string h = get_system_hostname();
-  if (map.empty()) return h + " ALSA";
-  return h + " ALSA " + std::to_string(map.front() + 1)
-         + "-" + std::to_string(map.back() + 1);
+static bool get_registry_route_source_ip(
+    const std::string& registry_address,
+    uint16_t registry_port,
+    const std::vector<std::string>& nmos_node_ips,
+    std::string& source_ip,
+    std::string& error) {
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  hints.ai_protocol = IPPROTO_UDP;
+
+  addrinfo* resolved = nullptr;
+  const std::string service = std::to_string(registry_port);
+  const int resolve_error =
+      getaddrinfo(registry_address.c_str(), service.c_str(), &hints, &resolved);
+  if (resolve_error != 0) {
+    error = gai_strerror(resolve_error);
+    return false;
+  }
+
+  std::string routed_source_ip;
+  int last_socket_error = 0;
+  for (const addrinfo* address = resolved; address; address = address->ai_next) {
+    const int fd = socket(address->ai_family, address->ai_socktype,
+                          address->ai_protocol);
+    if (fd < 0) {
+      last_socket_error = errno;
+      continue;
+    }
+
+    // Connecting a UDP socket selects the kernel route without sending data.
+    if (connect(fd, address->ai_addr,
+                static_cast<socklen_t>(address->ai_addrlen)) == 0) {
+      sockaddr_in local_address{};
+      socklen_t local_address_length = sizeof(local_address);
+      if (getsockname(fd, reinterpret_cast<sockaddr*>(&local_address),
+                      &local_address_length) == 0) {
+        char ip[INET_ADDRSTRLEN]{};
+        if (inet_ntop(AF_INET, &local_address.sin_addr, ip, sizeof(ip))) {
+          routed_source_ip = ip;
+          if (std::find(nmos_node_ips.begin(), nmos_node_ips.end(),
+                        routed_source_ip) != nmos_node_ips.end()) {
+            source_ip = routed_source_ip;
+            close(fd);
+            freeaddrinfo(resolved);
+            return true;
+          }
+        } else {
+          last_socket_error = errno;
+        }
+      } else {
+        last_socket_error = errno;
+      }
+    } else {
+      last_socket_error = errno;
+    }
+    close(fd);
+  }
+  freeaddrinfo(resolved);
+
+  if (!routed_source_ip.empty()) {
+    error = "route to registry selects source IP " + routed_source_ip +
+            ", which is not among the configured NMOS listener addresses";
+  } else if (last_socket_error != 0) {
+    error = std::strerror(last_socket_error);
+  } else {
+    error = "no IPv4 route to registry address";
+  }
+  return false;
 }
 
-static std::string make_uuid5(const std::string& ns_str, const std::string& name) {
-  boost::uuids::string_generator sgen;
-  boost::uuids::uuid ns = sgen(ns_str);
-#if BOOST_VERSION >= 106700
-  boost::uuids::name_generator_sha1 ngen(ns);
-#else
-  boost::uuids::name_generator ngen(ns);
-#endif
-  return boost::uuids::to_string(ngen(name));
+// Build NMOS label: "<hostname> ALSA <first>-<last>" using 1-indexed channel
+// numbers.
+static std::string make_nmos_label(const std::vector<uint8_t>& map) {
+  std::string h = get_system_hostname();
+  if (map.empty())
+    return h + " ALSA";
+  return h + " ALSA " + std::to_string(map.front() + 1) + "-" +
+         std::to_string(map.back() + 1);
 }
 
 static std::string make_version() {
   auto now = std::chrono::system_clock::now().time_since_epoch();
   auto secs = std::chrono::duration_cast<std::chrono::seconds>(now).count();
-  auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() %
-               1'000'000'000LL;
+  auto nanos =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() %
+      1'000'000'000LL;
   return std::to_string(secs) + ":" + std::to_string(nanos);
 }
 
 static bool is_multicast(const std::string& addr) {
-  struct in_addr a {};
+  struct in_addr a{};
   if (inet_pton(AF_INET, addr.c_str(), &a) == 1) {
     uint32_t ip = ntohl(a.s_addr);
     return ip >= 0xE0000000u && ip <= 0xEFFFFFFFu;
@@ -91,8 +153,8 @@ static bool is_multicast(const std::string& addr) {
 }
 
 static void codec_to_nmos(const std::string& codec,
-                           std::string& media_type,
-                           int& bit_depth) {
+                          std::string& media_type,
+                          int& bit_depth) {
   if (codec == "L16") {
     media_type = "audio/L16";
     bit_depth = 16;
@@ -110,7 +172,8 @@ static std::string make_channels_json(const std::vector<uint8_t>& map) {
   ss << "[";
   size_t n = map.size();
   for (size_t i = 0; i < n; ++i) {
-    if (i > 0) ss << ", ";
+    if (i > 0)
+      ss << ", ";
     ss << "{\"label\": \"";
     if (n == 2) {
       ss << (i == 0 ? "Left" : "Right");
@@ -125,7 +188,8 @@ static std::string make_channels_json(const std::vector<uint8_t>& map) {
 
 static void set_nmos_headers(Response& res) {
   res.set_header("Access-Control-Allow-Origin", "*");
-  res.set_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+  res.set_header("Access-Control-Allow-Methods",
+                 "GET, HEAD, POST, PUT, PATCH, OPTIONS");
   res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept");
   res.set_header("Cache-Control", "no-cache, no-store");
 }
@@ -138,8 +202,15 @@ static void nmos_ok(Response& res, const std::string& body) {
 static void nmos_not_found(Response& res) {
   set_nmos_headers(res);
   res.status = 404;
+  res.set_content(R"({"code": 404, "error": "Not Found", "debug": ""})",
+                  "application/json");
+}
+
+static void nmos_not_implemented(Response& res) {
+  set_nmos_headers(res);
+  res.status = 501;
   res.set_content(
-      R"({"code": 404, "error": "Not Found", "debug": ""})",
+      R"({"code": 501, "error": "Not Implemented", "debug": ""})",
       "application/json");
 }
 
@@ -155,7 +226,8 @@ std::shared_ptr<NmosManager> NmosManager::create(
   if (auto ptr = instance.lock()) {
     return ptr;
   }
-  auto ptr = std::shared_ptr<NmosManager>(new NmosManager(session_manager, config));
+  auto ptr =
+      std::shared_ptr<NmosManager>(new NmosManager(session_manager, config));
   instance = ptr;
   return ptr;
 }
@@ -165,7 +237,8 @@ std::shared_ptr<NmosManager> NmosManager::create(
 // ---------------------------------------------------------------------------
 
 bool NmosManager::init() {
-  if (running_) return true;
+  if (running_)
+    return true;
   BOOST_LOG_TRIVIAL(info) << "NmosManager:: initializing";
   std::string node_id_str = config_->get_node_id();
 
@@ -174,15 +247,42 @@ bool NmosManager::init() {
   BOOST_LOG_TRIVIAL(info) << "NmosManager:: node_id = " << node_id_;
 
   device_id_ = make_uuid5(node_id_, "device");
+  for (const auto& interface_name : config_->get_nmos_interface_names()) {
+    auto [ip_addr, ip_str] = get_interface_ip(interface_name);
+    if (ip_str.empty()) {
+      BOOST_LOG_TRIVIAL(error) << "NmosManager:: no IPv4 address for NMOS "
+                               << "interface " << interface_name;
+      return false;
+    }
+    if (std::find(nmos_node_ips_.begin(), nmos_node_ips_.end(), ip_str) ==
+        nmos_node_ips_.end())
+      nmos_node_ips_.push_back(ip_str);
+  }
+  if (nmos_node_ips_.empty()) {
+    BOOST_LOG_TRIVIAL(error) << "NmosManager:: no NMOS interfaces configured";
+    return false;
+  }
+  std::string route_error;
+  if (!get_registry_route_source_ip(
+          config_->get_nmos_registry_address(),
+          config_->get_nmos_registry_port(), nmos_node_ips_, nmos_node_ip_,
+          route_error)) {
+    BOOST_LOG_TRIVIAL(error)
+        << "NmosManager:: cannot select an NMOS href address for registry "
+        << config_->get_nmos_registry_address() << ": " << route_error
+        << "; configure nmos_interface_name to include the routed interface";
+    return false;
+  }
+  BOOST_LOG_TRIVIAL(info) << "NmosManager:: NMOS Node href IP = "
+                          << nmos_node_ip_;
 
   rebuild_device_json_locked();
   node_json_ = build_node_json();
 
   // Register session-manager observers
-  session_manager_->add_ptp_status_observer(
-      [this](const std::string& status) {
-        return on_ptp_status_change(status);
-      });
+  session_manager_->add_ptp_status_observer([this](const std::string& status) {
+    return on_ptp_status_change(status);
+  });
   session_manager_->add_source_observer(
       SessionManager::SourceObserverType::add_source,
       [this](uint8_t id, const std::string& name, const std::string& sdp) {
@@ -205,22 +305,32 @@ bool NmosManager::init() {
       });
 
   running_ = true;
-  setup_node_api();
-  setup_connection_api();
+  while (node_api_servers_.size() < nmos_node_ips_.size()) {
+    auto server = std::make_unique<httplib::Server>();
+    setup_node_api(*server);
+    setup_connection_api(*server);
+    node_api_servers_.push_back(std::move(server));
+  }
 
   // Populate IS-04/IS-05 local state from existing session_manager snapshot
-  // synchronously so the Node API serves correct responses from the first request,
-  // independent of registry connectivity.
+  // synchronously so the Node API serves correct responses from the first
+  // request, independent of registry connectivity.
   for (const auto& src : session_manager_->get_sources())
     register_source_local(src.id);
   for (const auto& sink : session_manager_->get_sinks())
     register_sink_local(sink.id);
 
-  BOOST_LOG_TRIVIAL(info) << "NmosManager:: starting async server thread";
-  svr_res_ = std::async(std::launch::async, &NmosManager::server_worker, this);
-  BOOST_LOG_TRIVIAL(info) << "NmosManager:: starting async registration thread";
-  reg_res_ = std::async(std::launch::async, &NmosManager::registration_worker, this);
-  BOOST_LOG_TRIVIAL(info) << "NmosManager::init() complete";
+  BOOST_LOG_TRIVIAL(debug) << "NmosManager:: starting async server threads";
+  for (size_t i = 0; i < node_api_servers_.size(); ++i) {
+    svr_res_.push_back(
+        std::async(std::launch::async, &NmosManager::server_worker, this,
+                   node_api_servers_[i].get(), nmos_node_ips_[i]));
+  }
+  BOOST_LOG_TRIVIAL(debug)
+      << "NmosManager:: starting async registration thread";
+  reg_res_ =
+      std::async(std::launch::async, &NmosManager::registration_worker, this);
+  BOOST_LOG_TRIVIAL(debug) << "NmosManager::init() complete";
   return true;
 }
 
@@ -228,9 +338,15 @@ bool NmosManager::terminate() {
   if (running_) {
     running_ = false;
     events_cv_.notify_all();
-    node_api_svr_.stop();
-    if (svr_res_.valid()) svr_res_.get();
-    if (reg_res_.valid()) reg_res_.get();
+    for (auto& server : node_api_servers_)
+      server->stop();
+    for (auto& server_result : svr_res_)
+      if (server_result.valid())
+        server_result.get();
+    svr_res_.clear();
+    node_api_servers_.clear();
+    if (reg_res_.valid())
+      reg_res_.get();
   }
   return true;
 }
@@ -240,7 +356,7 @@ bool NmosManager::terminate() {
 // ---------------------------------------------------------------------------
 
 std::string NmosManager::make_resource_uuid(const std::string& type,
-                                             uint8_t id) const {
+                                            uint8_t id) const {
   return make_uuid5(node_id_, type + "-" + std::to_string(id));
 }
 
@@ -249,84 +365,61 @@ std::string NmosManager::make_resource_uuid(const std::string& type,
 // ---------------------------------------------------------------------------
 
 std::string NmosManager::build_api_endpoints() const {
-  struct ifaddrs *ifap, *ifa;
-  struct sockaddr_in* sa;
-  char* saddr;
-
   std::ostringstream ss;
-  bool first = true;
-
-  getifaddrs(&ifap);
-  for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
-    if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET) {
-      sa = (struct sockaddr_in*)ifa->ifa_addr;
-      saddr = inet_ntoa(sa->sin_addr);
-
-      if (first) {
-          first = false;
-      } else {
-          ss << "\n    ,";
-      }
-
-      ss << "\n    {"
-         << "\n      \"host\": \"" << saddr << "\","
-         << "\n      \"port\": " << config_->get_nmos_node_port() << ","
-         << "\n      \"protocol\": \"http\","
-         << "\n      \"authorization\": false"
-         << "\n    }";
-    }
+  for (size_t i = 0; i < nmos_node_ips_.size(); ++i) {
+    if (i)
+      ss << ",\n";
+    ss << "    {"
+       << "\n      \"host\": \"" << nmos_node_ips_[i] << "\","
+       << "\n      \"port\": " << config_->get_nmos_node_port() << ","
+       << "\n      \"protocol\": \"http\","
+       << "\n      \"authorization\": false"
+       << "\n    }";
   }
-
-  freeifaddrs(ifap);
   return ss.str();
 }
 
 std::string NmosManager::build_connections() const {
-  struct ifaddrs *ifap, *ifa;
-  struct sockaddr_in* sa;
-  char* saddr;
-
   std::ostringstream ss;
-  bool first = true;
-
-  getifaddrs(&ifap);
-  for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
-    if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET) {
-      sa = (struct sockaddr_in*)ifa->ifa_addr;
-      saddr = inet_ntoa(sa->sin_addr);
-
-      if (first) {
-          first = false;
-      } else {
-          ss << "\n    ,";
-      }
-
-      ss << "\n    {"
-         << "\n    \"href\": \"http://" << saddr
-         << ":" << config_->get_nmos_node_port() << "/x-nmos/connection/v1.1/\","
-         << "\n    \"type\": \"urn:x-nmos:control:sr-ctrl/v1.1\","
-         << "\n    \"authorization\": false"
-         << "\n  }";
-    }
+  for (size_t i = 0; i < nmos_node_ips_.size(); ++i) {
+    if (i)
+      ss << ",\n";
+    ss << "  {"
+       << "\n    \"href\": \"http://" << nmos_node_ips_[i] << ":"
+       << config_->get_nmos_node_port() << "/x-nmos/connection/v1.1/\","
+       << "\n    \"type\": \"urn:x-nmos:control:sr-ctrl/v1.1\","
+       << "\n    \"authorization\": false"
+       << "\n  }";
   }
-
-  freeifaddrs(ifap);
   return ss.str();
 }
 
 std::string NmosManager::build_interfaces() const {
-  std::ostringstream ss;
-  ss << "\n    {"
-     << "\n      \"name\": \"" << config_->get_interface_name(0) << "\","
-     << "\n      \"port_id\": \"" << colon_to_dash_mac(get_interface_mac(config_->get_interface_name(0)).second) << "\","
-     << "\n      \"chassis_id\": \"" << colon_to_dash_mac(config_->get_mac_addr_str()) << "\""
-     << "\n    }";
+  std::vector<std::string> interface_names;
+  for (uint8_t i = 0; i < 2; ++i) {
+    const auto& name = config_->get_interface_name(i);
+    if (!name.empty() &&
+        std::find(interface_names.begin(), interface_names.end(), name) ==
+            interface_names.end())
+      interface_names.push_back(name);
+  }
+  for (const auto& name : config_->get_nmos_interface_names()) {
+    if (std::find(interface_names.begin(), interface_names.end(), name) ==
+        interface_names.end())
+      interface_names.push_back(name);
+  }
 
-  if (config_->get_interface_name(1).length() > 0) {
-    ss << "\n    ,{"
-       << "\n      \"name\": \"" << config_->get_interface_name(1) << "\","
-       << "\n      \"port_id\": \"" << colon_to_dash_mac(get_interface_mac(config_->get_interface_name(1)).second) << "\","
-       << "\n      \"chassis_id\": \"" << colon_to_dash_mac(config_->get_mac_addr_str()) << "\""
+  std::ostringstream ss;
+  for (size_t i = 0; i < interface_names.size(); ++i) {
+    if (i)
+      ss << ",\n";
+    const auto& name = interface_names[i];
+    ss << "    {"
+       << "\n      \"name\": \"" << name << "\","
+       << "\n      \"port_id\": \""
+       << colon_to_dash_mac(get_interface_mac(name).second) << "\","
+       << "\n      \"chassis_id\": \""
+       << colon_to_dash_mac(config_->get_mac_addr_str()) << "\""
        << "\n    }";
   }
 
@@ -337,7 +430,8 @@ std::string NmosManager::build_node_json() const {
   PTPStatus ptp_status;
   session_manager_->get_ptp_status(ptp_status);
   std::string gmid = ptp_status.gmid;
-  for (char& c : gmid) c = tolower(c);
+  for (char& c : gmid)
+    c = tolower(c);
   std::ostringstream ss;
   ss << "{"
      << "\n  \"id\": \"" << node_id_ << "\""
@@ -345,8 +439,8 @@ std::string NmosManager::build_node_json() const {
      << ",\n  \"label\": \"" << config_->get_node_id() << "\""
      << ",\n  \"description\": \"AES67 Linux Daemon\""
      << ",\n  \"tags\": {}"
-     << ",\n  \"href\": \"http://" << config_->get_ip_addr_str()
-     << ":" << config_->get_nmos_node_port() << "/\""
+     << ",\n  \"href\": \"http://" << nmos_node_ip_ << ":"
+     << config_->get_nmos_node_port() << "/\""
      << ",\n  \"hostname\": \"" << get_system_hostname() << "\""
      << ",\n  \"api\": {"
      << "\n    \"versions\": [\"v1.3\"],"
@@ -360,8 +454,8 @@ std::string NmosManager::build_node_json() const {
      << "\n    \"traceable\": false,"
      << "\n    \"version\": \"IEEE1588-2008\","
      << "\n    \"gmid\": \"" << gmid << "\","
-     << "\n    \"locked\": " << std::boolalpha << (ptp_status.status == "locked")
-     << "\n  }]"
+     << "\n    \"locked\": " << std::boolalpha
+     << (ptp_status.status == "locked") << "\n  }]"
      << ",\n  \"interfaces\": [" << build_interfaces() << "\n  ]"
      << "\n}";
   return ss.str();
@@ -380,7 +474,8 @@ void NmosManager::rebuild_device_json_locked() {
      << ",\n  \"senders\": [";
   bool first = true;
   for (const auto& [id, sr] : senders_) {
-    if (!first) ss << ", ";
+    if (!first)
+      ss << ", ";
     ss << "\"" << sr.sender_id << "\"";
     first = false;
   }
@@ -388,7 +483,8 @@ void NmosManager::rebuild_device_json_locked() {
      << ",\n  \"receivers\": [";
   first = true;
   for (const auto& [id, rr] : receivers_) {
-    if (!first) ss << ", ";
+    if (!first)
+      ss << ", ";
     ss << "\"" << rr.receiver_id << "\"";
     first = false;
   }
@@ -399,9 +495,10 @@ void NmosManager::rebuild_device_json_locked() {
 }
 
 std::string NmosManager::build_source_json(const StreamSource& src,
-                                            const std::string& source_id) const {
+                                           const std::string& source_id) const {
   uint32_t sample_rate = config_->get_sample_rate();
-  uint32_t pkt = src.max_samples_per_packet > 0 ? src.max_samples_per_packet : 48;
+  uint32_t pkt =
+      src.max_samples_per_packet > 0 ? src.max_samples_per_packet : 48;
   std::ostringstream ss;
   ss << "{"
      << "\n  \"id\": \"" << source_id << "\""
@@ -416,16 +513,16 @@ std::string NmosManager::build_source_json(const StreamSource& src,
      << ", \"denominator\": " << pkt << "}"
      << ",\n  \"caps\": {}"
      << ",\n  \"format\": \"urn:x-nmos:format:audio\""
-     << ",\n  \"channels\": " << make_channels_json(src.map)
-     << "\n}";
+     << ",\n  \"channels\": " << make_channels_json(src.map) << "\n}";
   return ss.str();
 }
 
 std::string NmosManager::build_flow_json(const StreamSource& src,
-                                          const std::string& source_id,
-                                          const std::string& flow_id) const {
+                                         const std::string& source_id,
+                                         const std::string& flow_id) const {
   uint32_t sample_rate = config_->get_sample_rate();
-  uint32_t pkt = src.max_samples_per_packet > 0 ? src.max_samples_per_packet : 48;
+  uint32_t pkt =
+      src.max_samples_per_packet > 0 ? src.max_samples_per_packet : 48;
   std::string media_type;
   int bit_depth;
   codec_to_nmos(src.codec, media_type, bit_depth);
@@ -446,21 +543,34 @@ std::string NmosManager::build_flow_json(const StreamSource& src,
      << ",\n  \"sample_rate\": {\"numerator\": " << sample_rate
      << ", \"denominator\": 1}"
      << ",\n  \"bit_depth\": " << bit_depth
-     << ",\n  \"channels\": " << make_channels_json(src.map)
-     << "\n}";
+     << ",\n  \"channels\": " << make_channels_json(src.map) << "\n}";
   return ss.str();
 }
 
-std::string NmosManager::build_sender_json(const StreamSource& src,
-                                            uint8_t daemon_id,
-                                            const std::string& flow_id,
-                                            const std::string& sender_id,
-                                            const std::string& active_receiver_id) const {
+std::string NmosManager::build_sender_json(
+    const StreamSource& src,
+    uint8_t daemon_id,
+    const std::string& flow_id,
+    const std::string& sender_id,
+    const std::string& active_receiver_id) const {
   bool mcast = is_multicast(src.address);
-  std::string manifest = "http://" + config_->get_ip_addr_str() + ":" +
+  std::string manifest = "http://" + nmos_node_ip_ + ":" +
                          std::to_string(config_->get_nmos_node_port()) +
-                         "/x-nmos/connection/v1.1/single/senders/" + sender_id + "/transportfile/";
+                         "/x-nmos/connection/v1.1/single/senders/" + sender_id +
+                         "/transportfile/";
   std::ostringstream ss;
+  std::string bindings;
+  auto sender_tp = build_sender_tp(src);
+  for (size_t i = 0; i < sender_tp.size(); ++i) {
+    if (i)
+      bindings += ", ";
+    const std::string& interface_name = i == 0 ? config_->get_interface_name(0)
+                                               : config_->get_interface_name(1);
+    bindings += "\"" +
+                (interface_name.empty() ? config_->get_interface_name(0)
+                                        : interface_name) +
+                "\"";
+  }
   ss << "{"
      << "\n  \"id\": \"" << sender_id << "\""
      << ",\n  \"version\": \"" << make_version() << "\""
@@ -474,20 +584,54 @@ std::string NmosManager::build_sender_json(const StreamSource& src,
      << "\""
      << ",\n  \"device_id\": \"" << device_id_ << "\""
      << ",\n  \"manifest_href\": \"" << manifest << "\""
-     << ",\n  \"interface_bindings\": [\""
-     << config_->get_interface_name(0) << "\"]"
+     << ",\n  \"interface_bindings\": [" << bindings << "]"
      << ",\n  \"subscription\": {\"receiver_id\": ";
-  if (active_receiver_id.empty()) ss << "null";
-  else ss << "\"" << active_receiver_id << "\"";
+  if (active_receiver_id.empty())
+    ss << "null";
+  else
+    ss << "\"" << active_receiver_id << "\"";
   ss << ", \"active\": " << std::boolalpha << src.enabled << "}"
      << "\n}";
   return ss.str();
 }
 
-std::string NmosManager::build_receiver_json(const StreamSink& sink,
-                                              const std::string& receiver_id,
-                                              const std::string& active_sender_id) const {
+std::string NmosManager::build_receiver_json(
+    const StreamSink& sink,
+    const std::string& receiver_id,
+    const std::string& active_sender_id,
+    const std::string& transport_override) const {
   std::ostringstream ss;
+  std::string bindings = "\"" + config_->get_interface_name(0) + "\"";
+  if (sink.use_sdp && !sink.sdp.empty()) {
+    auto receiver_tp = build_receiver_tp_from_sdp(sink.sdp);
+    bindings.clear();
+    for (size_t i = 0; i < receiver_tp.size(); ++i) {
+      if (i)
+        bindings += ", ";
+      const std::string& interface_name = i == 0
+                                              ? config_->get_interface_name(0)
+                                              : config_->get_interface_name(1);
+      bindings += "\"" +
+                  (interface_name.empty() ? config_->get_interface_name(0)
+                                          : interface_name) +
+                  "\"";
+    }
+  }
+  std::string transport = "urn:x-nmos:transport:rtp.mcast";
+  if (!transport_override.empty()) {
+    transport = transport_override;
+  } else if (sink.use_sdp && !sink.sdp.empty()) {
+    std::string dest_ip;
+    auto pos = sink.sdp.find("c=IN IP4 ");
+    if (pos != std::string::npos) {
+      pos += 9;
+      auto end = sink.sdp.find_first_of("/\r\n", pos);
+      dest_ip = sink.sdp.substr(pos, end - pos);
+    }
+    transport = dest_ip.empty() || is_multicast(dest_ip)
+                    ? "urn:x-nmos:transport:rtp.mcast"
+                    : "urn:x-nmos:transport:rtp.ucast";
+  }
   ss << "{"
      << "\n  \"id\": \"" << receiver_id << "\""
      << ",\n  \"version\": \"" << make_version() << "\""
@@ -495,14 +639,15 @@ std::string NmosManager::build_receiver_json(const StreamSink& sink,
      << ",\n  \"description\": \"\""
      << ",\n  \"tags\": {}"
      << ",\n  \"device_id\": \"" << device_id_ << "\""
-     << ",\n  \"transport\": \"urn:x-nmos:transport:rtp.mcast\""
-     << ",\n  \"interface_bindings\": [\""
-     << config_->get_interface_name(0) << "\"]"
+     << ",\n  \"transport\": \"" << transport << "\""
+     << ",\n  \"interface_bindings\": [" << bindings << "]"
      << ",\n  \"format\": \"urn:x-nmos:format:audio\""
      << ",\n  \"caps\": {\"media_types\": [\"audio/L24\", \"audio/L16\"]}"
      << ",\n  \"subscription\": {\"sender_id\": ";
-  if (active_sender_id.empty()) ss << "null";
-  else ss << "\"" << active_sender_id << "\"";
+  if (active_sender_id.empty())
+    ss << "null";
+  else
+    ss << "\"" << active_sender_id << "\"";
   ss << ", \"active\": " << std::boolalpha << !active_sender_id.empty() << "}"
      << "\n}";
   return ss.str();
@@ -512,9 +657,8 @@ std::string NmosManager::build_receiver_json(const StreamSink& sink,
 // Node API server
 // ---------------------------------------------------------------------------
 
-void NmosManager::setup_node_api() {
-
-  node_api_svr_.set_logger([](const Request& req, const Response& res) {
+void NmosManager::setup_node_api(httplib::Server& server) {
+  server.set_logger([](const Request& req, const Response& res) {
     if (res.status == 200) {
       BOOST_LOG_TRIVIAL(info) << "nmos_node_svr:: " << req.method << " "
                               << req.path << " response " << res.status;
@@ -524,185 +668,218 @@ void NmosManager::setup_node_api() {
           << res.status << " " << res.body;
     }
   });
+  server.set_error_handler([](const Request&, Response& res) {
+    if (res.status == 404)
+      nmos_not_found(res);
+  });
   // CORS preflight
-  node_api_svr_.Options(R"(.*)", [](const Request&, Response& res) {
+  server.Options(R"(.*)", [](const Request&, Response& res) {
     set_nmos_headers(res);
     res.status = 200;
   });
 
   // Base discovery paths
-  node_api_svr_.Get("/x-nmos/?", [](const Request&, Response& res) {
-    nmos_ok(res, "[\"node/\"]");
+  server.Get("/x-nmos/?", [](const Request&, Response& res) {
+    nmos_ok(res, "[\"node/\", \"connection/\"]");
   });
-  node_api_svr_.Get("/x-nmos/node/?", [](const Request&, Response& res) {
+  server.Get("/x-nmos/node/?", [](const Request&, Response& res) {
     nmos_ok(res, "[\"v1.3/\"]");
   });
-  node_api_svr_.Get("/x-nmos/node/v1.3/?", [](const Request&, Response& res) {
-    nmos_ok(res, "[\"self/\", \"devices/\", \"sources/\", \"flows/\", \"senders/\", \"receivers/\"]");
+  server.Get("/x-nmos/node/v1.3/?", [](const Request&, Response& res) {
+    nmos_ok(res,
+            "[\"self/\", \"devices/\", \"sources/\", \"flows/\", \"senders/\", "
+            "\"receivers/\"]");
   });
 
   // Self
-  node_api_svr_.Get("/x-nmos/node/v1.3/self/?", [this](const Request&, Response& res) {
+  server.Get("/x-nmos/node/v1.3/self/?", [this](const Request&, Response& res) {
     std::shared_lock lock(resources_mutex_);
     nmos_ok(res, node_json_);
   });
 
   // Devices - list
-  node_api_svr_.Get("/x-nmos/node/v1.3/devices/?", [this](const Request&, Response& res) {
-    std::shared_lock lock(resources_mutex_);
-    nmos_ok(res, "[" + device_json_ + "]");
-  });
+  server.Get("/x-nmos/node/v1.3/devices/?",
+             [this](const Request&, Response& res) {
+               std::shared_lock lock(resources_mutex_);
+               nmos_ok(res, "[" + device_json_ + "]");
+             });
   // Devices - single
-  node_api_svr_.Get(R"(/x-nmos/node/v1.3/devices/([^/]+))",
-    [this](const Request& req, Response& res) {
-      std::string id = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      if (id == device_id_) {
-        nmos_ok(res, device_json_);
-      } else {
-        nmos_not_found(res);
-      }
-    });
+  server.Get(R"(/x-nmos/node/v1.3/devices/([^/]+))",
+             [this](const Request& req, Response& res) {
+               std::string id = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               if (id == device_id_) {
+                 nmos_ok(res, device_json_);
+               } else {
+                 nmos_not_found(res);
+               }
+             });
 
   // Sources - list
-  node_api_svr_.Get("/x-nmos/node/v1.3/sources/?", [this](const Request&, Response& res) {
-    std::shared_lock lock(resources_mutex_);
-    std::ostringstream ss;
-    ss << "[";
-    bool first = true;
-    for (const auto& [id, sr] : senders_) {
-      if (!first) ss << ", ";
-      ss << sr.source_json;
-      first = false;
-    }
-    ss << "]";
-    nmos_ok(res, ss.str());
-  });
+  server.Get("/x-nmos/node/v1.3/sources/?",
+             [this](const Request&, Response& res) {
+               std::shared_lock lock(resources_mutex_);
+               std::ostringstream ss;
+               ss << "[";
+               bool first = true;
+               for (const auto& [id, sr] : senders_) {
+                 if (!first)
+                   ss << ", ";
+                 ss << sr.source_json;
+                 first = false;
+               }
+               ss << "]";
+               nmos_ok(res, ss.str());
+             });
   // Sources - single
-  node_api_svr_.Get(R"(/x-nmos/node/v1.3/sources/([^/]+))",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, sr] : senders_) {
-        if (sr.source_id == uuid) {
-          nmos_ok(res, sr.source_json);
-          return;
-        }
-      }
-      nmos_not_found(res);
-    });
+  server.Get(R"(/x-nmos/node/v1.3/sources/([^/]+))",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, sr] : senders_) {
+                 if (sr.source_id == uuid) {
+                   nmos_ok(res, sr.source_json);
+                   return;
+                 }
+               }
+               nmos_not_found(res);
+             });
 
   // Flows - list
-  node_api_svr_.Get("/x-nmos/node/v1.3/flows/?", [this](const Request&, Response& res) {
-    std::shared_lock lock(resources_mutex_);
-    std::ostringstream ss;
-    ss << "[";
-    bool first = true;
-    for (const auto& [id, sr] : senders_) {
-      if (!first) ss << ", ";
-      ss << sr.flow_json;
-      first = false;
-    }
-    ss << "]";
-    nmos_ok(res, ss.str());
-  });
+  server.Get("/x-nmos/node/v1.3/flows/?",
+             [this](const Request&, Response& res) {
+               std::shared_lock lock(resources_mutex_);
+               std::ostringstream ss;
+               ss << "[";
+               bool first = true;
+               for (const auto& [id, sr] : senders_) {
+                 if (!first)
+                   ss << ", ";
+                 ss << sr.flow_json;
+                 first = false;
+               }
+               ss << "]";
+               nmos_ok(res, ss.str());
+             });
   // Flows - single
-  node_api_svr_.Get(R"(/x-nmos/node/v1.3/flows/([^/]+))",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, sr] : senders_) {
-        if (sr.flow_id == uuid) {
-          nmos_ok(res, sr.flow_json);
-          return;
-        }
-      }
-      nmos_not_found(res);
-    });
+  server.Get(R"(/x-nmos/node/v1.3/flows/([^/]+))",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, sr] : senders_) {
+                 if (sr.flow_id == uuid) {
+                   nmos_ok(res, sr.flow_json);
+                   return;
+                 }
+               }
+               nmos_not_found(res);
+             });
 
   // Senders - SDP (must be registered before the single-sender handler)
-  node_api_svr_.Get(R"(/x-nmos/node/v1.3/senders/([^/]+)/sdp)",
-    [this](const Request& req, Response& res) {
-      std::string sender_uuid = req.matches[1];
-      uint8_t daemon_id = 0;
-      bool found = false;
-      {
-        std::shared_lock lock(resources_mutex_);
-        for (const auto& [id, sr] : senders_) {
-          if (sr.sender_id == sender_uuid) {
-            daemon_id = id;
-            found = true;
-            break;
-          }
-        }
-      }
-      if (!found) {
-        nmos_not_found(res);
-        return;
-      }
-      std::string sdp;
-      if (auto ec = session_manager_->get_source_sdp(daemon_id, sdp); !ec) {
-        set_nmos_headers(res);
-        res.set_content(sdp, "application/sdp");
-      } else {
-        nmos_not_found(res);
-      }
-    });
+  server.Get(R"(/x-nmos/node/v1.3/senders/([^/]+)/sdp)",
+             [this](const Request& req, Response& res) {
+               std::string sender_uuid = req.matches[1];
+               uint8_t daemon_id = 0;
+               bool found = false;
+               {
+                 std::shared_lock lock(resources_mutex_);
+                 for (const auto& [id, sr] : senders_) {
+                   if (sr.sender_id == sender_uuid) {
+                     daemon_id = id;
+                     found = true;
+                     break;
+                   }
+                 }
+               }
+               if (!found) {
+                 nmos_not_found(res);
+                 return;
+               }
+               std::string sdp;
+               if (auto ec = session_manager_->get_source_sdp(daemon_id, sdp);
+                   !ec) {
+                 set_nmos_headers(res);
+                 res.set_content(sdp, "application/sdp");
+               } else {
+                 nmos_not_found(res);
+               }
+             });
   // Senders - list
-  node_api_svr_.Get("/x-nmos/node/v1.3/senders/?", [this](const Request&, Response& res) {
-    std::shared_lock lock(resources_mutex_);
-    std::ostringstream ss;
-    ss << "[";
-    bool first = true;
-    for (const auto& [id, sr] : senders_) {
-      if (!first) ss << ", ";
-      ss << sr.sender_json;
-      first = false;
-    }
-    ss << "]";
-    nmos_ok(res, ss.str());
-  });
+  server.Get("/x-nmos/node/v1.3/senders/?",
+             [this](const Request&, Response& res) {
+               std::shared_lock lock(resources_mutex_);
+               std::ostringstream ss;
+               ss << "[";
+               bool first = true;
+               for (const auto& [id, sr] : senders_) {
+                 if (!first)
+                   ss << ", ";
+                 ss << sr.sender_json;
+                 first = false;
+               }
+               ss << "]";
+               nmos_ok(res, ss.str());
+             });
   // Senders - single
-  node_api_svr_.Get(R"(/x-nmos/node/v1.3/senders/([^/]+))",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, sr] : senders_) {
-        if (sr.sender_id == uuid) {
-          nmos_ok(res, sr.sender_json);
-          return;
-        }
-      }
-      nmos_not_found(res);
-    });
+  server.Get(R"(/x-nmos/node/v1.3/senders/([^/]+))",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, sr] : senders_) {
+                 if (sr.sender_id == uuid) {
+                   nmos_ok(res, sr.sender_json);
+                   return;
+                 }
+               }
+               nmos_not_found(res);
+             });
 
   // Receivers - list
-  node_api_svr_.Get("/x-nmos/node/v1.3/receivers/?", [this](const Request&, Response& res) {
-    std::shared_lock lock(resources_mutex_);
-    std::ostringstream ss;
-    ss << "[";
-    bool first = true;
-    for (const auto& [id, rr] : receivers_) {
-      if (!first) ss << ", ";
-      ss << rr.receiver_json;
-      first = false;
-    }
-    ss << "]";
-    nmos_ok(res, ss.str());
-  });
+  server.Get("/x-nmos/node/v1.3/receivers/?",
+             [this](const Request&, Response& res) {
+               std::shared_lock lock(resources_mutex_);
+               std::ostringstream ss;
+               ss << "[";
+               bool first = true;
+               for (const auto& [id, rr] : receivers_) {
+                 if (!first)
+                   ss << ", ";
+                 ss << rr.receiver_json;
+                 first = false;
+               }
+               ss << "]";
+               nmos_ok(res, ss.str());
+             });
   // Receivers - single
-  node_api_svr_.Get(R"(/x-nmos/node/v1.3/receivers/([^/]+))",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, rr] : receivers_) {
-        if (rr.receiver_id == uuid) {
-          nmos_ok(res, rr.receiver_json);
-          return;
-        }
-      }
-      nmos_not_found(res);
-    });
+  server.Get(R"(/x-nmos/node/v1.3/receivers/([^/]+))",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, rr] : receivers_) {
+                 if (rr.receiver_id == uuid) {
+                   nmos_ok(res, rr.receiver_json);
+                   return;
+                 }
+               }
+               nmos_not_found(res);
+             });
+  server.Put(R"(/x-nmos/node/v1.3/receivers/([^/]+)/target/?)",
+             [this](const Request& req, Response& res) {
+               const std::string& uuid = req.matches[1];
+               {
+                 std::shared_lock lock(resources_mutex_);
+                 const bool found = std::any_of(
+                     receivers_.begin(), receivers_.end(),
+                     [&uuid](const auto& entry) {
+                       return entry.second.receiver_id == uuid;
+                     });
+                 if (!found) {
+                   nmos_not_found(res);
+                   return;
+                 }
+               }
+               nmos_not_implemented(res);
+             });
 }
 
 // ---------------------------------------------------------------------------
@@ -714,10 +891,12 @@ void NmosManager::setup_node_api() {
 static std::string sdp_extract_field(const std::string& sdp,
                                      const std::string& prefix) {
   auto pos = sdp.find(prefix);
-  if (pos == std::string::npos) return "";
+  if (pos == std::string::npos)
+    return "";
   pos += prefix.size();
   auto end = sdp.find_first_of("\r\n", pos);
-  return sdp.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+  return sdp.substr(pos,
+                    end == std::string::npos ? std::string::npos : end - pos);
 }
 
 // Extract first multicast/unicast destination IP from c= line.
@@ -725,57 +904,129 @@ static std::string sdp_connection_ip(const std::string& sdp) {
   std::string c = sdp_extract_field(sdp, "c=IN IP4 ");
   // strip /ttl/layers suffix
   auto slash = c.find('/');
-  if (slash != std::string::npos) c = c.substr(0, slash);
+  if (slash != std::string::npos)
+    c = c.substr(0, slash);
   return c;
 }
 
 // Extract port from first m= line.
 static uint16_t sdp_media_port(const std::string& sdp) {
   auto pos = sdp.find("m=audio ");
-  if (pos == std::string::npos) return 5004;
+  if (pos == std::string::npos)
+    return 5004;
   pos += 8;
   auto end = sdp.find(' ', pos);
-  try { return static_cast<uint16_t>(std::stoi(sdp.substr(pos, end - pos))); }
-  catch (...) { return 5004; }
+  try {
+    return static_cast<uint16_t>(std::stoi(sdp.substr(pos, end - pos)));
+  } catch (...) {
+    return 5004;
+  }
 }
 
 // Extract source from a=source-filter line (SSM).
 static std::string sdp_source_filter_ip(const std::string& sdp) {
   auto pos = sdp.find("a=source-filter: incl IN IP4 ");
-  if (pos == std::string::npos) return "";
+  if (pos == std::string::npos)
+    return "";
   pos += 29;
   // format: <mcast> <source>
   auto sp = sdp.find(' ', pos);
-  if (sp == std::string::npos) return "";
+  if (sp == std::string::npos)
+    return "";
   auto end = sdp.find_first_of("\r\n", sp + 1);
-  return sdp.substr(sp + 1, end == std::string::npos ? std::string::npos : end - sp - 1);
+  return sdp.substr(
+      sp + 1, end == std::string::npos ? std::string::npos : end - sp - 1);
+}
+
+static std::string sdp_nth_field(const std::string& sdp,
+                                 const std::string& prefix,
+                                 size_t index) {
+  size_t pos = 0;
+  for (size_t i = 0; i <= index; ++i) {
+    pos = sdp.find(prefix, pos);
+    if (pos == std::string::npos)
+      return "";
+    if (i < index)
+      pos += prefix.size();
+  }
+  pos += prefix.size();
+  auto end = sdp.find_first_of("\r\n", pos);
+  return sdp.substr(pos,
+                    end == std::string::npos ? std::string::npos : end - pos);
+}
+
+static std::string sdp_nth_connection_ip(const std::string& sdp, size_t index) {
+  std::string c = sdp_nth_field(sdp, "c=IN IP4 ", index);
+  auto slash = c.find('/');
+  if (slash != std::string::npos)
+    c.resize(slash);
+  return c;
+}
+
+static uint16_t sdp_nth_media_port(const std::string& sdp, size_t index) {
+  size_t pos = 0;
+  for (size_t i = 0; i <= index; ++i) {
+    pos = sdp.find("m=audio ", pos);
+    if (pos == std::string::npos)
+      return 5004;
+    if (i < index)
+      pos += 8;
+  }
+  pos += 8;
+  auto end = sdp.find(' ', pos);
+  try {
+    return static_cast<uint16_t>(std::stoi(sdp.substr(pos, end - pos)));
+  } catch (...) {
+    return 5004;
+  }
+}
+
+static std::string sdp_nth_source_filter_ip(const std::string& sdp,
+                                            size_t index) {
+  std::string line = sdp_nth_field(sdp, "a=source-filter: incl IN IP4 ", index);
+  auto sp = line.find(' ');
+  if (sp == std::string::npos)
+    return "";
+  return line.substr(sp + 1);
 }
 
 // --- Transport params JSON helpers ---
 
-std::string NmosManager::tp_sender_json(const SenderTp& tp) const {
+std::string NmosManager::tp_sender_json(
+    const std::vector<SenderTp>& legs) const {
   std::ostringstream ss;
-  ss << std::boolalpha
-     << "{\"source_ip\": \"" << tp.source_ip << "\""
-     << ", \"destination_ip\": \"" << tp.destination_ip << "\""
-     << ", \"source_port\": " << tp.source_port
-     << ", \"destination_port\": " << tp.destination_port
-     << ", \"rtp_enabled\": " << tp.rtp_enabled
-     << "}";
+  ss << std::boolalpha;
+  for (size_t i = 0; i < legs.size(); ++i) {
+    if (i)
+      ss << ", ";
+    const auto& tp = legs[i];
+    ss << "{\"source_ip\": \"" << tp.source_ip << "\""
+       << ", \"destination_ip\": \"" << tp.destination_ip << "\""
+       << ", \"source_port\": " << tp.source_port
+       << ", \"destination_port\": " << tp.destination_port
+       << ", \"rtp_enabled\": " << tp.rtp_enabled << "}";
+  }
   return ss.str();
 }
 
-std::string NmosManager::tp_receiver_json(const ReceiverTp& tp) const {
+std::string NmosManager::tp_receiver_json(
+    const std::vector<ReceiverTp>& legs) const {
   std::ostringstream ss;
-  ss << std::boolalpha
-     << "{\"interface_ip\": \"" << tp.interface_ip << "\""
-     << ", \"multicast_ip\": ";
-  if (tp.multicast_ip.empty()) ss << "null";
-  else ss << "\"" << tp.multicast_ip << "\"";
-  ss << ", \"destination_port\": " << tp.destination_port
-     << ", \"source_ip\": \"" << tp.source_ip << "\""
-     << ", \"rtp_enabled\": " << tp.rtp_enabled
-     << "}";
+  ss << std::boolalpha;
+  for (size_t i = 0; i < legs.size(); ++i) {
+    if (i)
+      ss << ", ";
+    const auto& tp = legs[i];
+    ss << "{\"interface_ip\": \"" << tp.interface_ip << "\""
+       << ", \"multicast_ip\": ";
+    if (tp.multicast_ip.empty())
+      ss << "null";
+    else
+      ss << "\"" << tp.multicast_ip << "\"";
+    ss << ", \"destination_port\": " << tp.destination_port
+       << ", \"source_ip\": \"" << tp.source_ip << "\""
+       << ", \"rtp_enabled\": " << tp.rtp_enabled << "}";
+  }
   return ss.str();
 }
 
@@ -786,18 +1037,18 @@ std::string NmosManager::activation_json(const Is05Activation& act) const {
   std::ostringstream ss;
   ss << "{\"mode\": " << q(act.mode)
      << ", \"requested_time\": " << q(act.requested_time)
-     << ", \"activation_time\": " << q(act.activation_time)
-     << "}";
+     << ", \"activation_time\": " << q(act.activation_time) << "}";
   return ss.str();
 }
 
 std::string NmosManager::staged_sender_json(const SenderResources& sr) const {
   std::ostringstream ss;
-  ss << std::boolalpha
-     << "{\"master_enable\": " << sr.staged_master_enable
+  ss << std::boolalpha << "{\"master_enable\": " << sr.staged_master_enable
      << ", \"receiver_id\": ";
-  if (sr.staged_receiver_id.empty()) ss << "null";
-  else ss << "\"" << sr.staged_receiver_id << "\"";
+  if (sr.staged_receiver_id.empty())
+    ss << "null";
+  else
+    ss << "\"" << sr.staged_receiver_id << "\"";
   ss << ", \"activation\": " << activation_json(sr.staged_act)
      << ", \"transport_params\": [" << tp_sender_json(sr.staged_tp) << "]}";
   return ss.str();
@@ -805,35 +1056,40 @@ std::string NmosManager::staged_sender_json(const SenderResources& sr) const {
 
 std::string NmosManager::active_sender_json(const SenderResources& sr) const {
   std::ostringstream ss;
-  ss << std::boolalpha
-     << "{\"master_enable\": " << sr.active_master_enable
+  ss << std::boolalpha << "{\"master_enable\": " << sr.active_master_enable
      << ", \"receiver_id\": ";
-  if (sr.active_receiver_id.empty()) ss << "null";
-  else ss << "\"" << sr.active_receiver_id << "\"";
+  if (sr.active_receiver_id.empty())
+    ss << "null";
+  else
+    ss << "\"" << sr.active_receiver_id << "\"";
   ss << ", \"activation\": " << activation_json(sr.active_act)
      << ", \"transport_params\": [" << tp_sender_json(sr.active_tp) << "]}";
   return ss.str();
 }
 
-std::string NmosManager::staged_receiver_json(const ReceiverResources& rr) const {
+std::string NmosManager::staged_receiver_json(
+    const ReceiverResources& rr) const {
   std::ostringstream ss;
-  ss << std::boolalpha
-     << "{\"master_enable\": " << rr.staged_master_enable
+  ss << std::boolalpha << "{\"master_enable\": " << rr.staged_master_enable
      << ", \"sender_id\": ";
-  if (rr.staged_sender_id.empty()) ss << "null";
-  else ss << "\"" << rr.staged_sender_id << "\"";
+  if (rr.staged_sender_id.empty())
+    ss << "null";
+  else
+    ss << "\"" << rr.staged_sender_id << "\"";
   ss << ", \"activation\": " << activation_json(rr.staged_act)
      << ", \"transport_params\": [" << tp_receiver_json(rr.staged_tp) << "]}";
   return ss.str();
 }
 
-std::string NmosManager::active_receiver_json(const ReceiverResources& rr) const {
+std::string NmosManager::active_receiver_json(
+    const ReceiverResources& rr) const {
   std::ostringstream ss;
-  ss << std::boolalpha
-     << "{\"master_enable\": " << rr.active_master_enable
+  ss << std::boolalpha << "{\"master_enable\": " << rr.active_master_enable
      << ", \"sender_id\": ";
-  if (rr.active_sender_id.empty()) ss << "null";
-  else ss << "\"" << rr.active_sender_id << "\"";
+  if (rr.active_sender_id.empty())
+    ss << "null";
+  else
+    ss << "\"" << rr.active_sender_id << "\"";
   ss << ", \"activation\": " << activation_json(rr.active_act)
      << ", \"transport_params\": [" << tp_receiver_json(rr.active_tp) << "]}";
   return ss.str();
@@ -841,29 +1097,72 @@ std::string NmosManager::active_receiver_json(const ReceiverResources& rr) const
 
 // --- Transport param builders from daemon state ---
 
-NmosManager::SenderTp NmosManager::build_sender_tp(const StreamSource& src) const {
-  SenderTp tp;
-  tp.source_ip       = config_->get_ip_addr_str();
-  tp.destination_ip  = src.address;
-  tp.source_port     = config_->get_rtp_port();
-  tp.destination_port = config_->get_rtp_port();
-  tp.rtp_enabled     = src.enabled;
-  return tp;
+std::vector<NmosManager::SenderTp> NmosManager::build_sender_tp(
+    const StreamSource& src) const {
+  std::vector<SenderTp> legs;
+  std::string sdp;
+  if (!session_manager_->get_source_sdp(src.id, sdp)) {
+    for (size_t i = 0; i < 2; ++i) {
+      std::string dest_ip = sdp_nth_connection_ip(sdp, i);
+      if (dest_ip.empty())
+        break;
+      SenderTp tp;
+      tp.source_ip = i == 0 ? config_->get_ip_addr_str() : ([this]() {
+        auto [ip, str] = get_interface_ip(config_->get_interface_name(1));
+        return str.empty() ? config_->get_ip_addr_str() : str;
+      })();
+      tp.destination_ip = dest_ip;
+      tp.source_port = config_->get_rtp_port();
+      tp.destination_port = sdp_nth_media_port(sdp, i);
+      tp.rtp_enabled = src.enabled;
+      legs.push_back(tp);
+    }
+  }
+  if (legs.empty()) {
+    SenderTp tp;
+    tp.source_ip = config_->get_ip_addr_str();
+    tp.destination_ip = src.address;
+    tp.source_port = config_->get_rtp_port();
+    tp.destination_port = config_->get_rtp_port();
+    tp.rtp_enabled = src.enabled;
+    legs.push_back(tp);
+  }
+  return legs;
 }
 
-NmosManager::ReceiverTp NmosManager::build_receiver_tp_from_sdp(
+std::vector<NmosManager::ReceiverTp> NmosManager::build_receiver_tp_from_sdp(
     const std::string& sdp) const {
-  ReceiverTp tp;
-  tp.interface_ip      = config_->get_ip_addr_str();
-  std::string dest_ip  = sdp_connection_ip(sdp);
-  if (is_multicast(dest_ip)) {
-    tp.multicast_ip = dest_ip;
+  std::vector<ReceiverTp> legs;
+  for (size_t i = 0; i < 2; ++i) {
+    std::string dest_ip = sdp_nth_connection_ip(sdp, i);
+    if (dest_ip.empty())
+      break;
+    ReceiverTp tp;
+    tp.interface_ip = i == 0 ? config_->get_ip_addr_str() : ([this]() {
+      auto [ip, str] = get_interface_ip(config_->get_interface_name(1));
+      return str.empty() ? config_->get_ip_addr_str() : str;
+    })();
+    if (is_multicast(dest_ip))
+      tp.multicast_ip = dest_ip;
+    tp.destination_port = sdp_nth_media_port(sdp, i);
+    std::string src_ip = sdp_nth_source_filter_ip(sdp, i);
+    tp.source_ip = src_ip.empty() ? "auto" : src_ip;
+    tp.rtp_enabled = true;
+    legs.push_back(tp);
   }
-  tp.destination_port  = sdp_media_port(sdp);
-  std::string src_ip   = sdp_source_filter_ip(sdp);
-  tp.source_ip         = src_ip.empty() ? "auto" : src_ip;
-  tp.rtp_enabled       = true;
-  return tp;
+  if (legs.empty()) {
+    ReceiverTp tp;
+    tp.interface_ip = config_->get_ip_addr_str();
+    std::string dest_ip = sdp_connection_ip(sdp);
+    if (is_multicast(dest_ip))
+      tp.multicast_ip = dest_ip;
+    tp.destination_port = sdp_media_port(sdp);
+    std::string src_ip = sdp_source_filter_ip(sdp);
+    tp.source_ip = src_ip.empty() ? "auto" : src_ip;
+    tp.rtp_enabled = true;
+    legs.push_back(tp);
+  }
+  return legs;
 }
 
 // --- PATCH body parsing ---
@@ -886,7 +1185,10 @@ bool NmosManager::patch_sender_staged(uint8_t daemon_id,
 
   std::unique_lock lock(resources_mutex_);
   auto it = senders_.find(daemon_id);
-  if (it == senders_.end()) { err = "not found"; return false; }
+  if (it == senders_.end()) {
+    err = "not found";
+    return false;
+  }
   SenderResources& sr = it->second;
 
   if (auto v = pt.get_optional<bool>("master_enable"))
@@ -900,20 +1202,29 @@ bool NmosManager::patch_sender_staged(uint8_t daemon_id,
   if (auto v = pt.get_optional<std::string>("activation.requested_time"))
     act.requested_time = (*v == "null") ? "" : *v;
 
-  // transport_params (array, first leg only)
+  // Transport params array, preserving all supplied legs.
   auto tp_child = pt.get_child_optional("transport_params");
   if (tp_child && !tp_child->empty()) {
-    const auto& leg = tp_child->begin()->second;
-    if (auto v = leg.get_optional<std::string>("source_ip"))
-      sr.staged_tp.source_ip = *v;
-    if (auto v = leg.get_optional<std::string>("destination_ip"))
-      sr.staged_tp.destination_ip = *v;
-    if (auto v = leg.get_optional<uint16_t>("source_port"))
-      sr.staged_tp.source_port = *v;
-    if (auto v = leg.get_optional<uint16_t>("destination_port"))
-      sr.staged_tp.destination_port = *v;
-    if (auto v = leg.get_optional<bool>("rtp_enabled"))
-      sr.staged_tp.rtp_enabled = *v;
+    sr.staged_tp.clear();
+    size_t leg_index = 0;
+    for (const auto& item : *tp_child) {
+      const auto& leg = item.second;
+      SenderTp tp;
+      if (leg_index < sr.active_tp.size())
+        tp = sr.active_tp[leg_index];
+      if (auto v = leg.get_optional<std::string>("source_ip"))
+        tp.source_ip = *v;
+      if (auto v = leg.get_optional<std::string>("destination_ip"))
+        tp.destination_ip = *v;
+      if (auto v = leg.get_optional<uint16_t>("source_port"))
+        tp.source_port = *v;
+      if (auto v = leg.get_optional<uint16_t>("destination_port"))
+        tp.destination_port = *v;
+      if (auto v = leg.get_optional<bool>("rtp_enabled"))
+        tp.rtp_enabled = *v;
+      sr.staged_tp.push_back(tp);
+      ++leg_index;
+    }
   }
 
   // Capture staged JSON BEFORE activation fires observer events
@@ -933,16 +1244,21 @@ bool NmosManager::patch_sender_staged(uint8_t daemon_id,
              act.mode == "activate_scheduled_absolute") {
     int64_t deadline = 0;
     auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (act.mode == "activate_scheduled_relative" && !act.requested_time.empty()) {
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+    if (act.mode == "activate_scheduled_relative" &&
+        !act.requested_time.empty()) {
       // requested_time = "<secs>:<nanos>"
       auto colon = act.requested_time.find(':');
       try {
         int64_t s = std::stoll(act.requested_time.substr(0, colon));
         int64_t n = colon != std::string::npos
-                    ? std::stoll(act.requested_time.substr(colon + 1)) : 0;
+                        ? std::stoll(act.requested_time.substr(colon + 1))
+                        : 0;
         deadline = now_ns + s * 1'000'000'000LL + n;
-      } catch (...) { deadline = now_ns + 1'000'000'000LL; }
+      } catch (...) {
+        deadline = now_ns + 1'000'000'000LL;
+      }
     } else {
       // absolute: use TAI — approximate as system clock + 1s fallback
       deadline = now_ns + 1'000'000'000LL;
@@ -972,7 +1288,10 @@ bool NmosManager::patch_receiver_staged(uint8_t daemon_id,
 
   std::unique_lock lock(resources_mutex_);
   auto it = receivers_.find(daemon_id);
-  if (it == receivers_.end()) { err = "not found"; return false; }
+  if (it == receivers_.end()) {
+    err = "not found";
+    return false;
+  }
   ReceiverResources& rr = it->second;
 
   if (auto v = pt.get_optional<bool>("master_enable"))
@@ -988,17 +1307,32 @@ bool NmosManager::patch_receiver_staged(uint8_t daemon_id,
 
   auto tp_child = pt.get_child_optional("transport_params");
   if (tp_child && !tp_child->empty()) {
-    const auto& leg = tp_child->begin()->second;
-    if (auto v = leg.get_optional<std::string>("interface_ip"))
-      rr.staged_tp.interface_ip = *v;
-    if (auto v = leg.get_optional<std::string>("multicast_ip"))
-      rr.staged_tp.multicast_ip = (*v == "null") ? "" : *v;
-    if (auto v = leg.get_optional<uint16_t>("destination_port"))
-      rr.staged_tp.destination_port = *v;
-    if (auto v = leg.get_optional<std::string>("source_ip"))
-      rr.staged_tp.source_ip = *v;
-    if (auto v = leg.get_optional<bool>("rtp_enabled"))
-      rr.staged_tp.rtp_enabled = *v;
+    rr.staged_tp.clear();
+    size_t leg_index = 0;
+    bool has_multicast = false;
+    for (const auto& item : *tp_child) {
+      const auto& leg = item.second;
+      ReceiverTp tp;
+      if (leg_index < rr.active_tp.size())
+        tp = rr.active_tp[leg_index];
+      if (auto v = leg.get_optional<std::string>("interface_ip"))
+        tp.interface_ip = *v;
+      if (auto v = leg.get_optional<std::string>("multicast_ip")) {
+        tp.multicast_ip = (*v == "null") ? "" : *v;
+        if (!tp.multicast_ip.empty())
+          has_multicast = true;
+      }
+      if (auto v = leg.get_optional<uint16_t>("destination_port"))
+        tp.destination_port = *v;
+      if (auto v = leg.get_optional<std::string>("source_ip"))
+        tp.source_ip = *v;
+      if (auto v = leg.get_optional<bool>("rtp_enabled"))
+        tp.rtp_enabled = *v;
+      rr.staged_tp.push_back(tp);
+      ++leg_index;
+    }
+    rr.staged_transport = has_multicast ? "urn:x-nmos:transport:rtp.mcast"
+                                        : "urn:x-nmos:transport:rtp.ucast";
   }
 
   // Capture staged JSON BEFORE activation fires observer events
@@ -1015,15 +1349,20 @@ bool NmosManager::patch_receiver_staged(uint8_t daemon_id,
              act.mode == "activate_scheduled_absolute") {
     int64_t deadline = 0;
     auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (act.mode == "activate_scheduled_relative" && !act.requested_time.empty()) {
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+    if (act.mode == "activate_scheduled_relative" &&
+        !act.requested_time.empty()) {
       auto colon = act.requested_time.find(':');
       try {
         int64_t s = std::stoll(act.requested_time.substr(0, colon));
         int64_t n = colon != std::string::npos
-                    ? std::stoll(act.requested_time.substr(colon + 1)) : 0;
+                        ? std::stoll(act.requested_time.substr(colon + 1))
+                        : 0;
         deadline = now_ns + s * 1'000'000'000LL + n;
-      } catch (...) { deadline = now_ns + 1'000'000'000LL; }
+      } catch (...) {
+        deadline = now_ns + 1'000'000'000LL;
+      }
     } else {
       deadline = now_ns + 1'000'000'000LL;
     }
@@ -1039,20 +1378,21 @@ bool NmosManager::patch_receiver_staged(uint8_t daemon_id,
 // --- Remote sender SDP fetch ---
 
 // Fetch SDP for a remote sender UUID:
-//   1. Query the IS-04 query/registry API for the sender object to get manifest_href
+//   1. Query the IS-04 query/registry API for the sender object to get
+//   manifest_href
 //   2. Fetch the SDP (application/sdp) from manifest_href
 // Falls back to empty sdp on any error so the caller can decide what to do.
 void NmosManager::fetch_remote_sender_sdp(const std::string& sender_uuid,
-                                           std::string& sdp) {
+                                          std::string& sdp) {
   sdp.clear();
 
   // Step 1: query registry query API for sender
   const std::string reg_host = config_->get_nmos_registry_address();
-  const uint16_t    reg_port = config_->get_nmos_registry_port();
+  const uint16_t query_port = config_->get_nmos_query_port();
   std::string manifest_href;
 
   {
-    Client cli(reg_host.c_str(), reg_port);
+    Client cli(reg_host.c_str(), query_port);
     cli.set_connection_timeout(3);
     cli.set_read_timeout(3);
     const std::string path = "/x-nmos/query/v1.3/senders/" + sender_uuid;
@@ -1069,33 +1409,41 @@ void NmosManager::fetch_remote_sender_sdp(const std::string& sender_uuid,
           manifest_href = res->body.substr(pos, end - pos);
       }
     } else {
-      BOOST_LOG_TRIVIAL(warning)
-          << "NmosManager:: IS-05 remote sender lookup: registry query failed for "
-          << sender_uuid << " (registry " << reg_host << ":" << reg_port << ")";
+      BOOST_LOG_TRIVIAL(warning) << "NmosManager:: IS-05 remote sender lookup: "
+                                    "registry query failed for "
+                                 << sender_uuid << " (registry " << reg_host
+                                 << ":" << query_port << ")";
     }
   }
 
   if (manifest_href.empty()) {
     BOOST_LOG_TRIVIAL(warning)
-        << "NmosManager:: IS-05 remote sender lookup: no manifest_href for " << sender_uuid;
+        << "NmosManager:: IS-05 remote sender lookup: no manifest_href for "
+        << sender_uuid;
     return;
   }
 
   // Step 2: fetch SDP from manifest_href
   // Parse manifest_href for host/port/path
-  auto trim_http = [](const std::string& url) -> std::tuple<std::string,uint16_t,std::string> {
+  auto trim_http = [](const std::string& url)
+      -> std::tuple<std::string, uint16_t, std::string> {
     // Expect "http://host[:port]/path"
     auto after = url;
-    if (after.substr(0, 7) == "http://") after = after.substr(7);
+    if (after.substr(0, 7) == "http://")
+      after = after.substr(7);
     auto slash = after.find('/');
-    std::string host_port = slash != std::string::npos ? after.substr(0, slash) : after;
-    std::string path      = slash != std::string::npos ? after.substr(slash) : "/";
+    std::string host_port =
+        slash != std::string::npos ? after.substr(0, slash) : after;
+    std::string path = slash != std::string::npos ? after.substr(slash) : "/";
     auto colon = host_port.find(':');
-    std::string host  = colon != std::string::npos ? host_port.substr(0, colon) : host_port;
-    uint16_t    port  = 80;
+    std::string host =
+        colon != std::string::npos ? host_port.substr(0, colon) : host_port;
+    uint16_t port = 80;
     if (colon != std::string::npos) {
-      try { port = static_cast<uint16_t>(std::stoi(host_port.substr(colon + 1))); }
-      catch (...) {}
+      try {
+        port = static_cast<uint16_t>(std::stoi(host_port.substr(colon + 1)));
+      } catch (...) {
+      }
     }
     return {host, port, path};
   };
@@ -1121,15 +1469,16 @@ void NmosManager::fetch_remote_sender_sdp(const std::string& sender_uuid,
 void NmosManager::apply_sender_activation(uint8_t daemon_id) {
   std::unique_lock lock(resources_mutex_);
   auto it = senders_.find(daemon_id);
-  if (it == senders_.end()) return;
+  if (it == senders_.end())
+    return;
   SenderResources& sr = it->second;
 
   // Promote staged → active
-  sr.active_master_enable  = sr.staged_master_enable;
-  sr.active_receiver_id    = sr.staged_receiver_id;
-  sr.active_act            = sr.staged_act;
-  sr.active_tp             = sr.staged_tp;
-  sr.active_act.mode       = sr.staged_act.mode;
+  sr.active_master_enable = sr.staged_master_enable;
+  sr.active_receiver_id = sr.staged_receiver_id;
+  sr.active_act = sr.staged_act;
+  sr.active_tp = sr.staged_tp;
+  sr.active_act.mode = sr.staged_act.mode;
   sr.active_act.activation_time = sr.staged_act.activation_time;
 
   // Update IS-04 sender JSON to reflect new subscription
@@ -1139,26 +1488,29 @@ void NmosManager::apply_sender_activation(uint8_t daemon_id) {
     std::unique_lock l2(resources_mutex_);
     if (senders_.count(daemon_id)) {
       SenderResources& sr2 = senders_[daemon_id];
-      sr2.sender_json = build_sender_json(src, daemon_id, sr2.flow_id,
-                                          sr2.sender_id, sr2.active_receiver_id);
+      sr2.sender_json = build_sender_json(
+          src, daemon_id, sr2.flow_id, sr2.sender_id, sr2.active_receiver_id);
     }
   }
 }
 
 void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
   // Snapshot staged state
-  bool        master_enable;
+  bool master_enable;
   std::string sender_id;
-  ReceiverTp  tp;
+  std::vector<ReceiverTp> tp;
+  std::string staged_transport;
   std::string activation_time;
   std::string staged_act_mode;
   {
     std::shared_lock lock(resources_mutex_);
     auto it = receivers_.find(daemon_id);
-    if (it == receivers_.end()) return;
-    master_enable   = it->second.staged_master_enable;
-    sender_id       = it->second.staged_sender_id;
-    tp              = it->second.staged_tp;
+    if (it == receivers_.end())
+      return;
+    master_enable = it->second.staged_master_enable;
+    sender_id = it->second.staged_sender_id;
+    tp = it->second.staged_tp;
+    staged_transport = it->second.staged_transport;
     activation_time = it->second.staged_act.activation_time;
     staged_act_mode = it->second.staged_act.mode;
   }
@@ -1171,7 +1523,11 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
     {
       std::shared_lock lock(resources_mutex_);
       for (const auto& [sid, sr] : senders_) {
-        if (sr.sender_id == sender_id) { src_daemon_id = sid; found_local = true; break; }
+        if (sr.sender_id == sender_id) {
+          src_daemon_id = sid;
+          found_local = true;
+          break;
+        }
       }
     }
     if (found_local) {
@@ -1180,8 +1536,15 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
       // Remote sender: query registry for manifest_href, then fetch SDP
       fetch_remote_sender_sdp(sender_id, sdp);
     }
-    if (!sdp.empty())
+    if (!sdp.empty()) {
       tp = build_receiver_tp_from_sdp(sdp);
+      bool has_multicast = false;
+      for (const auto& leg : tp)
+        if (!leg.multicast_ip.empty())
+          has_multicast = true;
+      staged_transport = has_multicast ? "urn:x-nmos:transport:rtp.mcast"
+                                       : "urn:x-nmos:transport:rtp.ucast";
+    }
   }
 
   // Reject non-audio SDPs before touching active state or calling add_sink.
@@ -1200,13 +1563,15 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
   {
     std::unique_lock lock(resources_mutex_);
     auto it = receivers_.find(daemon_id);
-    if (it == receivers_.end()) return;
+    if (it == receivers_.end())
+      return;
     ReceiverResources& rr = it->second;
     rr.active_master_enable = master_enable;
-    rr.active_sender_id     = master_enable ? sender_id : "";
-    rr.active_act.mode      = staged_act_mode;
+    rr.active_sender_id = master_enable ? sender_id : "";
+    rr.active_act.mode = staged_act_mode;
     rr.active_act.activation_time = activation_time;
-    rr.active_tp            = tp;
+    rr.active_tp = tp;
+    rr.transport = staged_transport;
     // Preserve across the remove+add observer cycle triggered by add_sink below
     preserved_active_sender_ids_[daemon_id] = rr.active_sender_id;
   }
@@ -1216,16 +1581,16 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
     StreamSink sink;
     if (!session_manager_->get_sink(daemon_id, sink)) {
       sink.use_sdp = true;
-      sink.sdp     = sdp;
-      sink.source  = "";
+      sink.sdp = sdp;
+      sink.source = "";
       session_manager_->add_sink(sink);
     }
   } else if (!master_enable) {
     StreamSink sink;
     if (!session_manager_->get_sink(daemon_id, sink)) {
       sink.use_sdp = false;
-      sink.sdp     = "";
-      sink.source  = "";
+      sink.sdp = "";
+      sink.source = "";
       session_manager_->add_sink(sink);
     }
   }
@@ -1237,7 +1602,8 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
     auto it = receivers_.find(daemon_id);
     if (it != receivers_.end()) {
       it->second.receiver_json = build_receiver_json(
-          sink, it->second.receiver_id, it->second.active_sender_id);
+          sink, it->second.receiver_id, it->second.active_sender_id,
+          it->second.transport);
     }
   }
 }
@@ -1245,14 +1611,17 @@ void NmosManager::apply_receiver_activation(uint8_t daemon_id) {
 // Process scheduled activations — called from registration_worker loop.
 void NmosManager::process_scheduled_activations() {
   auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count();
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
 
   std::vector<PendingActivation> due;
   {
     std::lock_guard<std::mutex> lock(pending_act_mutex_);
-    auto part = std::stable_partition(
-        pending_activations_.begin(), pending_activations_.end(),
-        [now_ns](const PendingActivation& pa) { return pa.deadline_ns > now_ns; });
+    auto part = std::stable_partition(pending_activations_.begin(),
+                                      pending_activations_.end(),
+                                      [now_ns](const PendingActivation& pa) {
+                                        return pa.deadline_ns > now_ns;
+                                      });
     due.assign(part, pending_activations_.end());
     pending_activations_.erase(part, pending_activations_.end());
   }
@@ -1271,17 +1640,21 @@ void NmosManager::process_scheduled_activations() {
           it->second.staged_act.activation_time = make_version();
       }
     }
-    if (pa.is_sender) apply_sender_activation(pa.daemon_id);
-    else              apply_receiver_activation(pa.daemon_id);
+    if (pa.is_sender)
+      apply_sender_activation(pa.daemon_id);
+    else
+      apply_receiver_activation(pa.daemon_id);
     // Reset staged activation
     {
       std::unique_lock lock(resources_mutex_);
       if (pa.is_sender) {
         auto it = senders_.find(pa.daemon_id);
-        if (it != senders_.end()) it->second.staged_act = {};
+        if (it != senders_.end())
+          it->second.staged_act = {};
       } else {
         auto it = receivers_.find(pa.daemon_id);
-        if (it != receivers_.end()) it->second.staged_act = {};
+        if (it != receivers_.end())
+          it->second.staged_act = {};
       }
     }
   }
@@ -1305,262 +1678,326 @@ static void conn_not_found(Response& res) {
 static void conn_bad_request(Response& res, const std::string& msg) {
   res.set_header("Access-Control-Allow-Origin", "*");
   res.status = 400;
-  res.set_content("{\"code\":400,\"error\":\"Bad Request\",\"debug\":\"" + msg + "\"}",
-                  "application/json");
+  res.set_content(
+      "{\"code\":400,\"error\":\"Bad Request\",\"debug\":\"" + msg + "\"}",
+      "application/json");
 }
 
-void NmosManager::setup_connection_api() {
+void NmosManager::setup_connection_api(httplib::Server& server) {
   // Discovery roots
-  node_api_svr_.Get("/x-nmos/connection/",
-    [](const Request&, Response& res) {
-      conn_ok(res, "[\"v1.1/\"]");
-    });
-  node_api_svr_.Get("/x-nmos/connection/v1.1/",
-    [](const Request&, Response& res) {
-      conn_ok(res, "[\"single/\", \"bulk/\"]");
-    });
-  node_api_svr_.Get("/x-nmos/connection/v1.1/single/",
-    [](const Request&, Response& res) {
-      conn_ok(res, "[\"senders/\", \"receivers/\"]");
-    });
-  node_api_svr_.Get("/x-nmos/connection/v1.1/bulk/",
-    [](const Request&, Response& res) {
-      conn_ok(res, "[\"senders/\", \"receivers/\"]");
-    });
+  server.Get("/x-nmos/connection/", [](const Request&, Response& res) {
+    conn_ok(res, "[\"v1.1/\"]");
+  });
+  server.Get("/x-nmos/connection/v1.1/", [](const Request&, Response& res) {
+    conn_ok(res, "[\"single/\", \"bulk/\"]");
+  });
+  server.Get("/x-nmos/connection/v1.1/single/",
+             [](const Request&, Response& res) {
+               conn_ok(res, "[\"senders/\", \"receivers/\"]");
+             });
+  server.Get("/x-nmos/connection/v1.1/bulk/",
+             [](const Request&, Response& res) {
+               conn_ok(res, "[\"senders/\", \"receivers/\"]");
+             });
 
   // ---- Single senders ----
 
   // List
-  node_api_svr_.Get("/x-nmos/connection/v1.1/single/senders/",
-    [this](const Request&, Response& res) {
-      std::shared_lock lock(resources_mutex_);
-      std::ostringstream ss;
-      ss << "[";
-      bool first = true;
-      for (const auto& [id, sr] : senders_) {
-        if (!first) ss << ", ";
-        ss << "\"" << sr.sender_id << "/\"";
-        first = false;
-      }
-      ss << "]";
-      conn_ok(res, ss.str());
-    });
+  server.Get("/x-nmos/connection/v1.1/single/senders/",
+             [this](const Request&, Response& res) {
+               std::shared_lock lock(resources_mutex_);
+               std::ostringstream ss;
+               ss << "[";
+               bool first = true;
+               for (const auto& [id, sr] : senders_) {
+                 if (!first)
+                   ss << ", ";
+                 ss << "\"" << sr.sender_id << "/\"";
+                 first = false;
+               }
+               ss << "]";
+               conn_ok(res, ss.str());
+             });
 
   // Index
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/?)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, sr] : senders_) {
-        if (sr.sender_id == uuid) {
-          conn_ok(res, "[\"constraints/\", \"staged/\", \"active/\", "
-                       "\"transportfile/\", \"transporttype\"]");
-          return;
-        }
-      }
-      conn_not_found(res);
-    });
+  server.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/?)",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, sr] : senders_) {
+                 if (sr.sender_id == uuid) {
+                   conn_ok(res,
+                           "[\"constraints/\", \"staged/\", \"active/\", "
+                           "\"transportfile/\", \"transporttype\"]");
+                   return;
+                 }
+               }
+               conn_not_found(res);
+             });
 
   // Constraints
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/constraints/?)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, sr] : senders_) {
-        if (sr.sender_id == uuid) { conn_ok(res, "[{}]"); return; }
-      }
-      conn_not_found(res);
-    });
+  server.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/constraints/?)",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, sr] : senders_) {
+                 if (sr.sender_id == uuid) {
+                   size_t leg_count =
+                       sr.active_tp.empty() ? 1 : sr.active_tp.size();
+                   conn_ok(res, leg_count == 1 ? "[{}]" : "[{}, {}]");
+                   return;
+                 }
+               }
+               conn_not_found(res);
+             });
 
   // Staged GET
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/staged/?)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, sr] : senders_) {
-        if (sr.sender_id == uuid) { conn_ok(res, staged_sender_json(sr)); return; }
-      }
-      conn_not_found(res);
-    });
+  server.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/staged/?)",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, sr] : senders_) {
+                 if (sr.sender_id == uuid) {
+                   conn_ok(res, staged_sender_json(sr));
+                   return;
+                 }
+               }
+               conn_not_found(res);
+             });
 
   // Staged PATCH
-  node_api_svr_.Patch(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/staged)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      uint8_t daemon_id = 0;
-      bool found = false;
-      {
-        std::shared_lock lock(resources_mutex_);
-        for (const auto& [id, sr] : senders_) {
-          if (sr.sender_id == uuid) { daemon_id = id; found = true; break; }
-        }
-      }
-      if (!found) { conn_not_found(res); return; }
-      std::string err, staged_json;
-      if (!patch_sender_staged(daemon_id, req.body, err, staged_json)) {
-        conn_bad_request(res, err); return;
-      }
-      conn_ok(res, staged_json);
-    });
-
-  // Active GET
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/active/?)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, sr] : senders_) {
-        if (sr.sender_id == uuid) { conn_ok(res, active_sender_json(sr)); return; }
-      }
-      conn_not_found(res);
-    });
-
-  // Transport file (SDP)
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/transportfile/?)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      uint8_t daemon_id = 0;
-      bool found = false, enabled = false;
-      {
-        std::shared_lock lock(resources_mutex_);
-        for (const auto& [id, sr] : senders_) {
-          if (sr.sender_id == uuid) {
-            daemon_id = id; found = true;
-            enabled = sr.active_master_enable; break;
+  server.Patch(
+      R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/staged)",
+      [this](const Request& req, Response& res) {
+        std::string uuid = req.matches[1];
+        uint8_t daemon_id = 0;
+        bool found = false;
+        {
+          std::shared_lock lock(resources_mutex_);
+          for (const auto& [id, sr] : senders_) {
+            if (sr.sender_id == uuid) {
+              daemon_id = id;
+              found = true;
+              break;
+            }
           }
         }
-      }
-      if (!found) { conn_not_found(res); return; }
-      if (!enabled) { conn_not_found(res); return; }
-      std::string sdp;
-      if (!session_manager_->get_source_sdp(daemon_id, sdp)) {
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_content(sdp, "application/sdp");
-      } else conn_not_found(res);
-    });
+        if (!found) {
+          conn_not_found(res);
+          return;
+        }
+        std::string err, staged_json;
+        if (!patch_sender_staged(daemon_id, req.body, err, staged_json)) {
+          conn_bad_request(res, err);
+          return;
+        }
+        conn_ok(res, staged_json);
+      });
+
+  // Active GET
+  server.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/active/?)",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, sr] : senders_) {
+                 if (sr.sender_id == uuid) {
+                   conn_ok(res, active_sender_json(sr));
+                   return;
+                 }
+               }
+               conn_not_found(res);
+             });
+
+  // Transport file (SDP)
+  server.Get(
+      R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/transportfile/?)",
+      [this](const Request& req, Response& res) {
+        std::string uuid = req.matches[1];
+        uint8_t daemon_id = 0;
+        bool found = false, enabled = false;
+        {
+          std::shared_lock lock(resources_mutex_);
+          for (const auto& [id, sr] : senders_) {
+            if (sr.sender_id == uuid) {
+              daemon_id = id;
+              found = true;
+              enabled = sr.active_master_enable;
+              break;
+            }
+          }
+        }
+        if (!found) {
+          conn_not_found(res);
+          return;
+        }
+        if (!enabled) {
+          conn_not_found(res);
+          return;
+        }
+        std::string sdp;
+        if (!session_manager_->get_source_sdp(daemon_id, sdp)) {
+          res.set_header("Access-Control-Allow-Origin", "*");
+          res.set_content(sdp, "application/sdp");
+        } else
+          conn_not_found(res);
+      });
 
   // Transport type
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/transporttype)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, sr] : senders_) {
-        if (sr.sender_id == uuid) {
-          conn_ok(res, "\"urn:x-nmos:transport:rtp.mcast\""); return;
-        }
-      }
-      conn_not_found(res);
-    });
+  server.Get(R"(/x-nmos/connection/v1\.1/single/senders/([^/]+)/transporttype)",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, sr] : senders_) {
+                 if (sr.sender_id == uuid) {
+                   std::string transport =
+                       !sr.active_tp.empty() &&
+                               is_multicast(sr.active_tp[0].destination_ip)
+                           ? "urn:x-nmos:transport:rtp.mcast"
+                           : "urn:x-nmos:transport:rtp.ucast";
+                   conn_ok(res, "\"" + transport + "\"");
+                   return;
+                 }
+               }
+               conn_not_found(res);
+             });
 
   // ---- Single receivers ----
 
-  node_api_svr_.Get("/x-nmos/connection/v1.1/single/receivers/",
-    [this](const Request&, Response& res) {
-      std::shared_lock lock(resources_mutex_);
-      std::ostringstream ss;
-      ss << "[";
-      bool first = true;
-      for (const auto& [id, rr] : receivers_) {
-        if (!first) ss << ", ";
-        ss << "\"" << rr.receiver_id << "/\"";
-        first = false;
-      }
-      ss << "]";
-      conn_ok(res, ss.str());
-    });
+  server.Get("/x-nmos/connection/v1.1/single/receivers/",
+             [this](const Request&, Response& res) {
+               std::shared_lock lock(resources_mutex_);
+               std::ostringstream ss;
+               ss << "[";
+               bool first = true;
+               for (const auto& [id, rr] : receivers_) {
+                 if (!first)
+                   ss << ", ";
+                 ss << "\"" << rr.receiver_id << "/\"";
+                 first = false;
+               }
+               ss << "]";
+               conn_ok(res, ss.str());
+             });
 
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/?)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, rr] : receivers_) {
-        if (rr.receiver_id == uuid) {
-          conn_ok(res, "[\"constraints/\", \"staged/\", \"active/\", \"transporttype\"]");
-          return;
-        }
-      }
-      conn_not_found(res);
-    });
+  server.Get(R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/?)",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, rr] : receivers_) {
+                 if (rr.receiver_id == uuid) {
+                   conn_ok(res,
+                           "[\"constraints/\", \"staged/\", "
+                           "\"active/\", \"transporttype\"]");
+                   return;
+                 }
+               }
+               conn_not_found(res);
+             });
 
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/constraints/?)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, rr] : receivers_) {
-        if (rr.receiver_id == uuid) { conn_ok(res, "[{}]"); return; }
-      }
-      conn_not_found(res);
-    });
-
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/staged/?)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, rr] : receivers_) {
-        if (rr.receiver_id == uuid) { conn_ok(res, staged_receiver_json(rr)); return; }
-      }
-      conn_not_found(res);
-    });
-
-  node_api_svr_.Patch(R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/staged)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      uint8_t daemon_id = 0;
-      bool found = false;
-      {
+  server.Get(
+      R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/constraints/?)",
+      [this](const Request& req, Response& res) {
+        std::string uuid = req.matches[1];
         std::shared_lock lock(resources_mutex_);
         for (const auto& [id, rr] : receivers_) {
-          if (rr.receiver_id == uuid) { daemon_id = id; found = true; break; }
+          if (rr.receiver_id == uuid) {
+            size_t leg_count = rr.active_tp.empty() ? 1 : rr.active_tp.size();
+            conn_ok(res, leg_count == 1 ? "[{}]" : "[{}, {}]");
+            return;
+          }
         }
-      }
-      if (!found) { conn_not_found(res); return; }
-      std::string err, staged_json;
-      if (!patch_receiver_staged(daemon_id, req.body, err, staged_json)) {
-        conn_bad_request(res, err); return;
-      }
-      conn_ok(res, staged_json);
-    });
+        conn_not_found(res);
+      });
 
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/active/?)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, rr] : receivers_) {
-        if (rr.receiver_id == uuid) { conn_ok(res, active_receiver_json(rr)); return; }
-      }
-      conn_not_found(res);
-    });
+  server.Get(R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/staged/?)",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, rr] : receivers_) {
+                 if (rr.receiver_id == uuid) {
+                   conn_ok(res, staged_receiver_json(rr));
+                   return;
+                 }
+               }
+               conn_not_found(res);
+             });
 
-  node_api_svr_.Get(R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/transporttype)",
-    [this](const Request& req, Response& res) {
-      std::string uuid = req.matches[1];
-      std::shared_lock lock(resources_mutex_);
-      for (const auto& [id, rr] : receivers_) {
-        if (rr.receiver_id == uuid) {
-          conn_ok(res, "\"urn:x-nmos:transport:rtp.mcast\""); return;
+  server.Patch(
+      R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/staged)",
+      [this](const Request& req, Response& res) {
+        std::string uuid = req.matches[1];
+        uint8_t daemon_id = 0;
+        bool found = false;
+        {
+          std::shared_lock lock(resources_mutex_);
+          for (const auto& [id, rr] : receivers_) {
+            if (rr.receiver_id == uuid) {
+              daemon_id = id;
+              found = true;
+              break;
+            }
+          }
         }
-      }
-      conn_not_found(res);
-    });
+        if (!found) {
+          conn_not_found(res);
+          return;
+        }
+        std::string err, staged_json;
+        if (!patch_receiver_staged(daemon_id, req.body, err, staged_json)) {
+          conn_bad_request(res, err);
+          return;
+        }
+        conn_ok(res, staged_json);
+      });
+
+  server.Get(R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/active/?)",
+             [this](const Request& req, Response& res) {
+               std::string uuid = req.matches[1];
+               std::shared_lock lock(resources_mutex_);
+               for (const auto& [id, rr] : receivers_) {
+                 if (rr.receiver_id == uuid) {
+                   conn_ok(res, active_receiver_json(rr));
+                   return;
+                 }
+               }
+               conn_not_found(res);
+             });
+
+  server.Get(
+      R"(/x-nmos/connection/v1\.1/single/receivers/([^/]+)/transporttype)",
+      [this](const Request& req, Response& res) {
+        std::string uuid = req.matches[1];
+        std::shared_lock lock(resources_mutex_);
+        for (const auto& [id, rr] : receivers_) {
+          if (rr.receiver_id == uuid) {
+            conn_ok(res, "\"" + rr.transport + "\"");
+            return;
+          }
+        }
+        conn_not_found(res);
+      });
 
   // ---- Bulk endpoints ----
 
-  node_api_svr_.Get("/x-nmos/connection/v1.1/bulk/senders",
-    [](const Request&, Response& res) {
-      res.status = 405;
-      res.set_header("Allow", "POST");
-      res.set_content("{\"code\":405,\"error\":\"Method Not Allowed\",\"debug\":\"\"}",
-                      "application/json");
-    });
-  node_api_svr_.Get("/x-nmos/connection/v1.1/bulk/receivers",
-    [](const Request&, Response& res) {
-      res.status = 405;
-      res.set_header("Allow", "POST");
-      res.set_content("{\"code\":405,\"error\":\"Method Not Allowed\",\"debug\":\"\"}",
-                      "application/json");
-    });
+  server.Get("/x-nmos/connection/v1.1/bulk/senders", [](const Request&,
+                                                        Response& res) {
+    res.status = 405;
+    res.set_header("Allow", "POST");
+    res.set_content(
+        "{\"code\":405,\"error\":\"Method Not Allowed\",\"debug\":\"\"}",
+        "application/json");
+  });
+  server.Get("/x-nmos/connection/v1.1/bulk/receivers", [](const Request&,
+                                                          Response& res) {
+    res.status = 405;
+    res.set_header("Allow", "POST");
+    res.set_content(
+        "{\"code\":405,\"error\":\"Method Not Allowed\",\"debug\":\"\"}",
+        "application/json");
+  });
 
   auto bulk_handler = [this](const Request& req, Response& res,
-                              bool is_sender) {
+                             bool is_sender) {
     // Body: [{id: "uuid", params: {...}}, ...]
     namespace pt_ns = boost::property_tree;
     pt_ns::ptree pt;
@@ -1568,7 +2005,8 @@ void NmosManager::setup_connection_api() {
       std::istringstream ss(req.body);
       pt_ns::read_json(ss, pt);
     } catch (...) {
-      conn_bad_request(res, "invalid JSON"); return;
+      conn_bad_request(res, "invalid JSON");
+      return;
     }
 
     std::ostringstream out;
@@ -1580,7 +2018,9 @@ void NmosManager::setup_connection_api() {
       std::ostringstream params_ss;
       try {
         pt_ns::write_json(params_ss, item.get_child("params"));
-      } catch (...) { params_ss.str("{}"); }
+      } catch (...) {
+        params_ss.str("{}");
+      }
 
       uint8_t daemon_id = 0;
       bool found = false;
@@ -1588,27 +2028,42 @@ void NmosManager::setup_connection_api() {
         std::shared_lock lock(resources_mutex_);
         if (is_sender) {
           for (const auto& [id, sr] : senders_) {
-            if (sr.sender_id == uuid) { daemon_id = id; found = true; break; }
+            if (sr.sender_id == uuid) {
+              daemon_id = id;
+              found = true;
+              break;
+            }
           }
         } else {
           for (const auto& [id, rr] : receivers_) {
-            if (rr.receiver_id == uuid) { daemon_id = id; found = true; break; }
+            if (rr.receiver_id == uuid) {
+              daemon_id = id;
+              found = true;
+              break;
+            }
           }
         }
       }
 
       int code = 200;
       std::string err, staged_json_ignored;
-      if (!found) { code = 404; err = "not found"; }
-      else {
-        bool ok = is_sender ? patch_sender_staged(daemon_id, params_ss.str(), err, staged_json_ignored)
-                            : patch_receiver_staged(daemon_id, params_ss.str(), err, staged_json_ignored);
-        if (!ok) code = 400;
+      if (!found) {
+        code = 404;
+        err = "not found";
+      } else {
+        bool ok = is_sender ? patch_sender_staged(daemon_id, params_ss.str(),
+                                                  err, staged_json_ignored)
+                            : patch_receiver_staged(daemon_id, params_ss.str(),
+                                                    err, staged_json_ignored);
+        if (!ok)
+          code = 400;
       }
 
-      if (!first_out) out << ", ";
+      if (!first_out)
+        out << ", ";
       out << "{\"id\": \"" << uuid << "\", \"code\": " << code;
-      if (!err.empty()) out << ", \"error\": \"" << err << "\"";
+      if (!err.empty())
+        out << ", \"error\": \"" << err << "\"";
       out << "}";
       first_out = false;
     }
@@ -1617,22 +2072,25 @@ void NmosManager::setup_connection_api() {
     conn_ok(res, out.str());
   };
 
-  node_api_svr_.Post("/x-nmos/connection/v1.1/bulk/senders",
-    [bulk_handler](const Request& req, Response& res) {
-      bulk_handler(req, res, true);
-    });
-  node_api_svr_.Post("/x-nmos/connection/v1.1/bulk/receivers",
-    [bulk_handler](const Request& req, Response& res) {
-      bulk_handler(req, res, false);
-    });
+  server.Post("/x-nmos/connection/v1.1/bulk/senders",
+              [bulk_handler](const Request& req, Response& res) {
+                bulk_handler(req, res, true);
+              });
+  server.Post("/x-nmos/connection/v1.1/bulk/receivers",
+              [bulk_handler](const Request& req, Response& res) {
+                bulk_handler(req, res, false);
+              });
 }
 
-bool NmosManager::server_worker() {
+bool NmosManager::server_worker(httplib::Server* server,
+                                const std::string& ip) {
   BOOST_LOG_TRIVIAL(info) << "NmosManager:: Node API listening on port "
-                          << config_->get_nmos_node_port();
-  node_api_svr_.listen("0.0.0.0", config_->get_nmos_node_port());
-  BOOST_LOG_TRIVIAL(info) << "NmosManager:: Node API server started";
-  return true;
+                          << config_->get_nmos_node_port() << " on " << ip;
+  bool result = server->listen(ip, config_->get_nmos_node_port());
+  if (!result)
+    BOOST_LOG_TRIVIAL(error) << "NmosManager:: Node API failed to listen on "
+                             << ip << ":" << config_->get_nmos_node_port();
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,17 +2098,19 @@ bool NmosManager::server_worker() {
 // ---------------------------------------------------------------------------
 
 bool NmosManager::register_resource(const std::string& type,
-                                     const std::string& data_json) {
+                                    const std::string& data_json) {
   Client cli(config_->get_nmos_registry_address(),
-                      config_->get_nmos_registry_port());
+             config_->get_nmos_registry_port());
   cli.set_connection_timeout(5, 0);
   cli.set_read_timeout(10, 0);
 
-  std::string body = "{\"type\": \"" + type + "\", \"data\": " + data_json + "}";
-  auto res = cli.Post("/x-nmos/registration/v1.3/resource", body, "application/json");
+  std::string body =
+      "{\"type\": \"" + type + "\", \"data\": " + data_json + "}";
+  auto res =
+      cli.Post("/x-nmos/registration/v1.3/resource", body, "application/json");
   if (!res) {
-    BOOST_LOG_TRIVIAL(error) << "NmosManager:: register " << type
-                             << " failed (no response)";
+    BOOST_LOG_TRIVIAL(error)
+        << "NmosManager:: register " << type << " failed (no response)";
     return false;
   }
   if (res->status != 200 && res->status != 201) {
@@ -1663,17 +2123,17 @@ bool NmosManager::register_resource(const std::string& type,
 }
 
 bool NmosManager::unregister_resource(const std::string& type,
-                                       const std::string& id) {
+                                      const std::string& id) {
   Client cli(config_->get_nmos_registry_address(),
-                      config_->get_nmos_registry_port());
+             config_->get_nmos_registry_port());
   cli.set_connection_timeout(5, 0);
   cli.set_read_timeout(10, 0);
 
   std::string path = "/x-nmos/registration/v1.3/resource/" + type + "s/" + id;
   auto res = cli.Delete(path.c_str());
   if (!res) {
-    BOOST_LOG_TRIVIAL(warning) << "NmosManager:: unregister " << type << " " << id
-                               << " failed (no response)";
+    BOOST_LOG_TRIVIAL(warning) << "NmosManager:: unregister " << type << " "
+                               << id << " failed (no response)";
     return false;
   }
   if (res->status != 204) {
@@ -1686,23 +2146,25 @@ bool NmosManager::unregister_resource(const std::string& type,
 
 bool NmosManager::heartbeat() {
   Client cli(config_->get_nmos_registry_address(),
-                      config_->get_nmos_registry_port());
+             config_->get_nmos_registry_port());
   cli.set_connection_timeout(5, 0);
   cli.set_read_timeout(10, 0);
 
   std::string path = "/x-nmos/registration/v1.3/health/nodes/" + node_id_;
   auto res = cli.Post(path.c_str(), "", "application/json");
   if (!res) {
-    BOOST_LOG_TRIVIAL(warning) << "NmosManager:: heartbeat failed (no response)";
+    BOOST_LOG_TRIVIAL(warning)
+        << "NmosManager:: heartbeat failed (no response)";
     return false;
   }
   if (res->status == 404) {
-    BOOST_LOG_TRIVIAL(warning) << "NmosManager:: node expired from registry, re-registering";
+    BOOST_LOG_TRIVIAL(warning)
+        << "NmosManager:: node expired from registry, re-registering";
     return full_registration();
   }
   if (res->status != 200) {
-    BOOST_LOG_TRIVIAL(warning) << "NmosManager:: heartbeat returned HTTP "
-                               << res->status;
+    BOOST_LOG_TRIVIAL(warning)
+        << "NmosManager:: heartbeat returned HTTP " << res->status;
     return false;
   }
   return true;
@@ -1711,7 +2173,6 @@ bool NmosManager::heartbeat() {
 // ---------------------------------------------------------------------------
 // Resource registration
 // ---------------------------------------------------------------------------
-
 
 bool NmosManager::register_node() {
   auto node_json = build_node_json();
@@ -1724,45 +2185,47 @@ bool NmosManager::register_node() {
 bool NmosManager::register_source_local(uint8_t id) {
   StreamSource src;
   if (auto ec = session_manager_->get_source(id, src); ec) {
-    BOOST_LOG_TRIVIAL(error) << "NmosManager:: get_source(" << +id
-                             << ") failed: " << ec.message();
+    BOOST_LOG_TRIVIAL(error)
+        << "NmosManager:: get_source(" << +id << ") failed: " << ec.message();
     return false;
   }
   std::string source_id = make_resource_uuid("source", id);
-  std::string flow_id   = make_resource_uuid("flow",   id);
+  std::string flow_id = make_resource_uuid("flow", id);
   std::string sender_id = make_resource_uuid("sender", id);
-  SenderTp tp = build_sender_tp(src);
+  std::vector<SenderTp> tp = build_sender_tp(src);
   std::unique_lock lock(resources_mutex_);
-  SenderResources& sr   = senders_[id];
-  sr.source_id          = source_id;
-  sr.flow_id            = flow_id;
-  sr.sender_id          = sender_id;
-  sr.source_json        = build_source_json(src, source_id);
-  sr.flow_json          = build_flow_json(src, source_id, flow_id);
-  sr.sender_json        = build_sender_json(src, id, flow_id, sender_id, "");
+  SenderResources& sr = senders_[id];
+  sr.source_id = source_id;
+  sr.flow_id = flow_id;
+  sr.sender_id = sender_id;
+  sr.source_json = build_source_json(src, source_id);
+  sr.flow_json = build_flow_json(src, source_id, flow_id);
+  sr.sender_json = build_sender_json(src, id, flow_id, sender_id, "");
   sr.staged_master_enable = src.enabled;
-  sr.staged_tp            = tp;
+  sr.staged_tp = tp;
   sr.active_master_enable = src.enabled;
-  sr.active_tp            = tp;
+  sr.active_tp = tp;
   rebuild_device_json_locked();
   return true;
 }
 
 bool NmosManager::register_source(uint8_t id) {
-  if (!register_source_local(id)) return false;
+  if (!register_source_local(id))
+    return false;
   std::string src_json, fl_json, snd_json, dev_json;
   {
     std::shared_lock lock(resources_mutex_);
     auto it = senders_.find(id);
-    if (it == senders_.end()) return false;
+    if (it == senders_.end())
+      return false;
     src_json = it->second.source_json;
-    fl_json  = it->second.flow_json;
+    fl_json = it->second.flow_json;
     snd_json = it->second.sender_json;
     dev_json = device_json_;
   }
   // Best-effort registry push — failures are logged but not fatal.
   register_resource("source", src_json);
-  register_resource("flow",   fl_json);
+  register_resource("flow", fl_json);
   register_resource("sender", snd_json);
   register_resource("device", dev_json);
   return true;
@@ -1774,7 +2237,8 @@ bool NmosManager::unregister_source(uint8_t id) {
   {
     std::unique_lock lock(resources_mutex_);
     auto it = senders_.find(id);
-    if (it == senders_.end()) return true;
+    if (it == senders_.end())
+      return true;
     sr = it->second;
     senders_.erase(it);
     rebuild_device_json_locked();
@@ -1782,7 +2246,7 @@ bool NmosManager::unregister_source(uint8_t id) {
   }
   register_resource("device", dev_json);
   unregister_resource("sender", sr.sender_id);
-  unregister_resource("flow",   sr.flow_id);
+  unregister_resource("flow", sr.flow_id);
   unregister_resource("source", sr.source_id);
   return true;
 }
@@ -1790,42 +2254,56 @@ bool NmosManager::unregister_source(uint8_t id) {
 bool NmosManager::register_sink_local(uint8_t id) {
   StreamSink sink;
   if (auto ec = session_manager_->get_sink(id, sink); ec) {
-    BOOST_LOG_TRIVIAL(error) << "NmosManager:: get_sink(" << +id
-                             << ") failed: " << ec.message();
+    BOOST_LOG_TRIVIAL(error)
+        << "NmosManager:: get_sink(" << +id << ") failed: " << ec.message();
     return false;
   }
   std::string receiver_id = make_resource_uuid("receiver", id);
-  ReceiverTp tp;
-  tp.interface_ip = config_->get_ip_addr_str();
-  if (sink.use_sdp && !sink.sdp.empty())
+  std::vector<ReceiverTp> tp;
+  if (sink.use_sdp && !sink.sdp.empty()) {
     tp = build_receiver_tp_from_sdp(sink.sdp);
+  } else {
+    ReceiverTp leg;
+    leg.interface_ip = config_->get_ip_addr_str();
+    tp.push_back(leg);
+  }
   bool connected = sink.use_sdp && !sink.sdp.empty();
   std::unique_lock lock(resources_mutex_);
-  ReceiverResources& rr   = receivers_[id];
-  rr.receiver_id          = receiver_id;
-  rr.receiver_json        = build_receiver_json(sink, receiver_id, "");
+  ReceiverResources& rr = receivers_[id];
+  rr.receiver_id = receiver_id;
+  bool has_multicast = false;
+  for (const auto& leg : tp)
+    if (!leg.multicast_ip.empty())
+      has_multicast = true;
+  rr.transport = connected && !has_multicast ? "urn:x-nmos:transport:rtp.ucast"
+                                             : "urn:x-nmos:transport:rtp.mcast";
+  rr.staged_transport = rr.transport;
+  rr.receiver_json = build_receiver_json(sink, receiver_id, "", rr.transport);
   rr.staged_master_enable = connected;
-  rr.staged_tp            = tp;
+  rr.staged_tp = tp;
   rr.active_master_enable = connected;
-  rr.active_tp            = tp;
+  rr.active_tp = tp;
   // Restore IS-05 active sender preserved through a remove+add cycle
   auto pres = preserved_active_sender_ids_.find(id);
   if (pres != preserved_active_sender_ids_.end()) {
-    rr.active_sender_id  = pres->second;
+    rr.active_sender_id = pres->second;
     preserved_active_sender_ids_.erase(pres);
-    rr.receiver_json = build_receiver_json(sink, receiver_id, rr.active_sender_id);
+    rr.receiver_json = build_receiver_json(sink, receiver_id,
+                                           rr.active_sender_id, rr.transport);
   }
   rebuild_device_json_locked();
   return true;
 }
 
 bool NmosManager::register_sink(uint8_t id) {
-  if (!register_sink_local(id)) return false;
+  if (!register_sink_local(id))
+    return false;
   std::string rcv_json, dev_json;
   {
     std::shared_lock lock(resources_mutex_);
     auto it = receivers_.find(id);
-    if (it == receivers_.end()) return false;
+    if (it == receivers_.end())
+      return false;
     rcv_json = it->second.receiver_json;
     dev_json = device_json_;
   }
@@ -1841,7 +2319,8 @@ bool NmosManager::unregister_sink(uint8_t id) {
   {
     std::unique_lock lock(resources_mutex_);
     auto it = receivers_.find(id);
-    if (it == receivers_.end()) return true;
+    if (it == receivers_.end())
+      return true;
     rr = it->second;
     receivers_.erase(it);
     rebuild_device_json_locked();
@@ -1869,7 +2348,7 @@ bool NmosManager::full_registration() {
     to_push.emplace_back("device", device_json_);
     for (const auto& [id, sr] : senders_) {
       to_push.emplace_back("source", sr.source_json);
-      to_push.emplace_back("flow",   sr.flow_json);
+      to_push.emplace_back("flow", sr.flow_json);
       to_push.emplace_back("sender", sr.sender_json);
     }
     for (const auto& [id, rr] : receivers_)
@@ -1890,7 +2369,8 @@ bool NmosManager::full_registration() {
 // ---------------------------------------------------------------------------
 
 bool NmosManager::on_ptp_status_change(const std::string& status) {
-  if (!running_) return true;
+  if (!running_)
+    return true;
   {
     std::unique_lock lock(events_mutex_);
     pending_events_.push({EventType::PtpStatusChange, 0});
@@ -1899,9 +2379,11 @@ bool NmosManager::on_ptp_status_change(const std::string& status) {
   return true;
 }
 
-bool NmosManager::on_source_added(uint8_t id, const std::string& /*name*/,
-                                   const std::string& /*sdp*/) {
-  if (!running_) return true;
+bool NmosManager::on_source_added(uint8_t id,
+                                  const std::string& /*name*/,
+                                  const std::string& /*sdp*/) {
+  if (!running_)
+    return true;
   {
     std::unique_lock lock(events_mutex_);
     pending_events_.push({EventType::SourceAdded, id});
@@ -1910,9 +2392,11 @@ bool NmosManager::on_source_added(uint8_t id, const std::string& /*name*/,
   return true;
 }
 
-bool NmosManager::on_source_removed(uint8_t id, const std::string& /*name*/,
-                                     const std::string& /*sdp*/) {
-  if (!running_) return true;
+bool NmosManager::on_source_removed(uint8_t id,
+                                    const std::string& /*name*/,
+                                    const std::string& /*sdp*/) {
+  if (!running_)
+    return true;
   {
     std::unique_lock lock(events_mutex_);
     pending_events_.push({EventType::SourceRemoved, id});
@@ -1922,7 +2406,8 @@ bool NmosManager::on_source_removed(uint8_t id, const std::string& /*name*/,
 }
 
 bool NmosManager::on_sink_added(uint8_t id, const std::string& /*name*/) {
-  if (!running_) return true;
+  if (!running_)
+    return true;
   {
     std::unique_lock lock(events_mutex_);
     pending_events_.push({EventType::SinkAdded, id});
@@ -1932,7 +2417,8 @@ bool NmosManager::on_sink_added(uint8_t id, const std::string& /*name*/) {
 }
 
 bool NmosManager::on_sink_removed(uint8_t id, const std::string& /*name*/) {
-  if (!running_) return true;
+  if (!running_)
+    return true;
   {
     std::unique_lock lock(events_mutex_);
     pending_events_.push({EventType::SinkRemoved, id});
@@ -1958,8 +2444,9 @@ bool NmosManager::registration_worker() {
     // Drain pending events (wait up to 1 s for the next one)
     {
       std::unique_lock lock(events_mutex_);
-      events_cv_.wait_for(lock, std::chrono::seconds(1),
-                          [this] { return !pending_events_.empty() || !running_; });
+      events_cv_.wait_for(lock, std::chrono::seconds(1), [this] {
+        return !pending_events_.empty() || !running_;
+      });
 
       while (!pending_events_.empty()) {
         Event ev = pending_events_.front();
@@ -1967,11 +2454,21 @@ bool NmosManager::registration_worker() {
         lock.unlock();
 
         switch (ev.type) {
-          case EventType::PtpStatusChange: register_node(); break;
-          case EventType::SourceAdded:   register_source(ev.id);   break;
-          case EventType::SourceRemoved: unregister_source(ev.id); break;
-          case EventType::SinkAdded:     register_sink(ev.id);     break;
-          case EventType::SinkRemoved:   unregister_sink(ev.id);   break;
+          case EventType::PtpStatusChange:
+            register_node();
+            break;
+          case EventType::SourceAdded:
+            register_source(ev.id);
+            break;
+          case EventType::SourceRemoved:
+            unregister_source(ev.id);
+            break;
+          case EventType::SinkAdded:
+            register_sink(ev.id);
+            break;
+          case EventType::SinkRemoved:
+            unregister_sink(ev.id);
+            break;
         }
 
         lock.lock();
