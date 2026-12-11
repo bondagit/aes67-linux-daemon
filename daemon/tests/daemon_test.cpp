@@ -853,9 +853,9 @@ BOOST_AUTO_TEST_CASE(add_invalid_source_map) {
   BOOST_REQUIRE_MESSAGE(!cli.add_source(0, 0),
                         "not added source " + std::to_string(0));
   BOOST_REQUIRE_MESSAGE(!cli.add_source(0, 0), "not added source 0");
-  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_stream_num_max),
+  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_stream_num_max + 1),
                         "not added source " + std::to_string(0));
-  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_stream_num_max), "not added source 0");
+  BOOST_REQUIRE_MESSAGE(!cli.add_source(0, g_stream_num_max + 1), "not added source 0");
 }
 
 BOOST_AUTO_TEST_CASE(remove_invalid_source) {

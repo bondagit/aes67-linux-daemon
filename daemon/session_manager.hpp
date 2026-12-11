@@ -117,14 +117,15 @@ class SessionManager {
   // session manager interface
   bool init() {
     if (!running_) {
-      stream_id_max = config_->get_interface_num() > 1 ? 31 : 63;
+      // we only have 32 streams in case of st2022-7, otherwise we have 64
+      stream_id_max = config_->get_interface_num() > 1
+                          ? MAX_CHANNELS_BY_RTP_STREAM / 2 - 1
+                          : MAX_CHANNELS_BY_RTP_STREAM - 1;
       running_ = true;
       g_session_version = std::chrono::system_clock::now().time_since_epoch() /
                           std::chrono::seconds(1);
       // to have an increasing session versions between restarts
       res_ = std::async(std::launch::async, &SessionManager::worker, this);
-      // we only have 32 streams in case of st2022-7, otherwise we have 64
-      // streams
     }
     return true;
   }
