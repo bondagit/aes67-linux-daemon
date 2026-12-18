@@ -302,6 +302,7 @@ The [aes67-daemon branch of ravenna-alsa-lkm repository](https://github.com/bond
 
  The following patches have been applied to the original module:
 
+* integrated patch to check and discard incoming packet exceeding jitter buffer length (from driver version 2.5) see [issue-26](https://github.com/bondagit/ravenna-alsa-lkm/issues/26)
 * added support for a Sink RTP SSRC failover, see driver [issue-46](https://github.com/bondagit/ravenna-alsa-lkm/issues/46) and reordered playback packetization to send the period just copied from ALSA, see [pull 45](https://github.com/bondagit/ravenna-alsa-lkm/pull/45) (from driver version 2.4)
 * fixed ALSA DMA lifecycle race in capture/playback, see [issue-43](https://github.com/bondagit/ravenna-alsa-lkm/issues/43) and issue related to the usage of soft hrtimer for audio tick on kernels >= 6.15 causing RTP packets emitted in burst, see [issue-39](https://github.com/bondagit/ravenna-alsa-lkm/issues/39) (from driver version 2.3)
 * set of patches to improve driver stability and performance, see [367c166](https://github.com/bondagit/ravenna-alsa-lkm/commit/367c1665e8038272514a637ea03799350e8e12a8). Added _audio_cpu_affinity_ module parameter to have the audio timer pinned to a specific CPU (from driver 2.1).
