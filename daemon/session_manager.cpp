@@ -28,6 +28,7 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <chrono>
+#include <cmath>
 #include <experimental/map>
 #include <iostream>
 #include <map>
@@ -98,12 +99,13 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
 
   int num = 0;
   try {
-    enum class sdp_parser_status { init, time, media };
+    enum class sdp_parser_status { init, time, media, other_media };
     sdp_parser_status status = sdp_parser_status::init;
     std::stringstream ssstrem(sdp);
     std::string line;
     int mid = -1;
     bool dup = false;
+    double ptime[media_max]{0};
     while (getline(ssstrem, line, '\n') && mid < media_max) {
       boost::trim(line);
       ++num;
@@ -167,16 +169,26 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                       << num;
                   return false;
                 }
+              } else if (name == "mediaclk") {
+                /* a=mediaclk:direct=0 */
+                /* generic media clock, copy to all media */
+                if (value.substr(0, 7) == "direct=") {
+                  for (int i = 0; i < media_max; ++i) {
+                    info.stream[i].m_ui32RTPTimestampOffset =
+                        std::stoul(value.substr(7));
+                  }
+                }
               }
               break;
             case sdp_parser_status::media:
               /* audio media attributes */
               if (name == "rtpmap") {
                 /* a=rtpmap:98 L16/44100/8 */
+                /* a=rtpmap:98 L16/44100 */
                 std::vector<std::string> fields;
                 boost::split(fields, value,
                              [line](char c) { return c == ' ' || c == '/'; });
-                if (fields.size() < 4) {
+                if (fields.size() < 3) {
                   BOOST_LOG_TRIVIAL(error) << "session_manager:: invalid audio "
                                               "rtpmap in SDP at line "
                                            << num;
@@ -189,8 +201,9 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                   info.stream[mid].m_byWordLength =
                       get_codec_word_length(fields[1]);
                   info.stream[mid].m_ui32SamplingRate = std::stoul(fields[2]);
-                  if (info.stream[mid].m_byNbOfChannels !=
-                      std::stoi(fields[3])) {
+                  /* the number of channels can be omitted if it is one */
+                  int channels = fields.size() > 3 ? std::stoi(fields[3]) : 1;
+                  if (info.stream[mid].m_byNbOfChannels != channels) {
                     BOOST_LOG_TRIVIAL(warning)
                         << "session_manager:: invalid audio channel "
                            "number in SDP at line "
@@ -206,18 +219,16 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                 /* a=framecount:64-192 */
               } else if (name == "ptime") {
                 /* a=mediaclk:ptime=4.35374165 */
-                info.stream[mid].m_ui32MaxSamplesPerPacket =
-                    (static_cast<double>(info.stream[mid].m_ui32SamplingRate) *
-                     std::stod(value)) /
-                    1000;
+                ptime[mid] = std::stod(value);
               } else if (name == "mediaclk") {
                 /* a=mediaclk:direct=0 */
-                std::vector<std::string> fields;
-                boost::split(fields, value,
-                             [line](char c) { return c == '='; });
-                if (fields.size() == 2 && fields[0] == "direct") {
+                /* a=mediaclk:direct=963214424 rate=1000/1001 */
+                if (value.substr(0, 7) == "direct=") {
                   info.stream[mid].m_ui32RTPTimestampOffset =
-                      std::stoul(fields[1]);
+                      std::stoul(value.substr(7));
+                } else {
+                  /* any other clock overrides the one at session level */
+                  info.stream[mid].m_ui32RTPTimestampOffset = 0;
                 }
               } else if (name == "ts-refclk" && !info.ignore_refclk_gmid) {
                 /* a=ts-refclk:ptp=IEEE1588-2008:00-0C-29-FF-FE-0E-90-C8:0 */
@@ -243,6 +254,9 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                 /* a=mid:1*/
               }
               break;
+            case sdp_parser_status::other_media:
+              /* skip attributes of non audio media */
+              break;
           }
         } break;
         case 'm': {
@@ -262,6 +276,9 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                   std::stoi(fields[3]); /* take first payload */
               status = sdp_parser_status::media;
             }
+          } else {
+            /* skip connection info and attributes up to the next audio media */
+            status = sdp_parser_status::other_media;
           }
           break;
         }
@@ -324,6 +341,12 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
           }
           break;
       }
+    }
+    /* the sample rate is known only now, ptime may come before rtpmap */
+    for (int i = 0; i < media_max; ++i) {
+      info.stream[i].m_ui32MaxSamplesPerPacket =
+          std::round(static_cast<double>(info.stream[i].m_ui32SamplingRate) *
+                     ptime[i] / 1000);
     }
     if (dup && mid > 0) {
       /* DUP attribute and two audio media found */
