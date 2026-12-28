@@ -226,6 +226,9 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                 if (value.substr(0, 7) == "direct=") {
                   info.stream[mid].m_ui32RTPTimestampOffset =
                       std::stoul(value.substr(7));
+                } else {
+                  /* any other clock overrides the one at session level */
+                  info.stream[mid].m_ui32RTPTimestampOffset = 0;
                 }
               } else if (name == "ts-refclk" && !info.ignore_refclk_gmid) {
                 /* a=ts-refclk:ptp=IEEE1588-2008:00-0C-29-FF-FE-0E-90-C8:0 */
