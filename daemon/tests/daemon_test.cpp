@@ -933,6 +933,32 @@ BOOST_AUTO_TEST_CASE(source_check_sap_browser) {
                         "no remote sap sources");
 }
 
+BOOST_AUTO_TEST_CASE(source_check_sdp_line_end) {
+  Client cli;
+  BOOST_REQUIRE_MESSAGE(cli.add_source(0), "added source 0");
+  auto sdp = cli.get_source_sdp(0);
+  BOOST_REQUIRE_MESSAGE(sdp.first, "got source sdp 0");
+  std::stringstream ss(sdp.second);
+  std::string line;
+  while (getline(ss, line, '\n')) {
+    BOOST_CHECK_MESSAGE(!line.empty() && line.find('\r') == line.size() - 1,
+                        "CRLF at the end of " + line);
+  }
+  BOOST_CHECK_MESSAGE(sdp.second.back() == '\n', "last line is complete");
+  /* a sink reads this SDP and keeps it unchanged */
+  BOOST_REQUIRE_MESSAGE(cli.add_sink_url(0), "added sink 0");
+  auto json = cli.get_sinks();
+  BOOST_REQUIRE_MESSAGE(json.first, "got sinks");
+  boost::property_tree::ptree pt;
+  std::stringstream ss1(json.second);
+  boost::property_tree::read_json(ss1, pt);
+  BOOST_REQUIRE_EQUAL(pt.get_child("sinks").size(), 1);
+  BOOST_CHECK_EQUAL(
+      pt.get_child("sinks").front().second.get<std::string>("sdp"), sdp.second);
+  BOOST_REQUIRE_MESSAGE(cli.remove_sink(0), "removed sink 0");
+  BOOST_REQUIRE_MESSAGE(cli.remove_source(0), "removed source 0");
+}
+
 BOOST_AUTO_TEST_CASE(source_check_nmos_browser_filter) {
   Client cli;
   const auto json = cli.get_remote_nmos_sources();
