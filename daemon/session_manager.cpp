@@ -1030,7 +1030,7 @@ std::error_code SessionManager::add_sink(const StreamSink& sink) {
         << info.stream[mid].m_ui32PlayOutDelay;
 
     if (IN_MULTICAST(info.stream[mid].m_ui32DestIP)) {
-      auto mcast_mac_addr = get_mcast_mac_addr(info.stream[0].m_ui32DestIP);
+      auto mcast_mac_addr = get_mcast_mac_addr(info.stream[mid].m_ui32DestIP);
       std::copy(std::begin(mcast_mac_addr), std::end(mcast_mac_addr),
                 info.stream[mid].m_ui8DestMAC);
     } else {
