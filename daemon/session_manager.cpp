@@ -173,10 +173,11 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
               /* audio media attributes */
               if (name == "rtpmap") {
                 /* a=rtpmap:98 L16/44100/8 */
+                /* a=rtpmap:98 L16/44100 */
                 std::vector<std::string> fields;
                 boost::split(fields, value,
                              [line](char c) { return c == ' ' || c == '/'; });
-                if (fields.size() < 4) {
+                if (fields.size() < 3) {
                   BOOST_LOG_TRIVIAL(error) << "session_manager:: invalid audio "
                                               "rtpmap in SDP at line "
                                            << num;
@@ -189,8 +190,9 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                   info.stream[mid].m_byWordLength =
                       get_codec_word_length(fields[1]);
                   info.stream[mid].m_ui32SamplingRate = std::stoul(fields[2]);
-                  if (info.stream[mid].m_byNbOfChannels !=
-                      std::stoi(fields[3])) {
+                  /* the number of channels can be omitted if it is one */
+                  int channels = fields.size() > 3 ? std::stoi(fields[3]) : 1;
+                  if (info.stream[mid].m_byNbOfChannels != channels) {
                     BOOST_LOG_TRIVIAL(warning)
                         << "session_manager:: invalid audio channel "
                            "number in SDP at line "
