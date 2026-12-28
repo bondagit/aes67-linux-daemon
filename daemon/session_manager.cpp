@@ -169,6 +169,15 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                       << num;
                   return false;
                 }
+              } else if (name == "mediaclk") {
+                /* a=mediaclk:direct=0 */
+                /* generic media clock, copy to all media */
+                if (value.substr(0, 7) == "direct=") {
+                  for (int i = 0; i < media_max; ++i) {
+                    info.stream[i].m_ui32RTPTimestampOffset =
+                        std::stoul(value.substr(7));
+                  }
+                }
               }
               break;
             case sdp_parser_status::media:
@@ -213,12 +222,10 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                 ptime[mid] = std::stod(value);
               } else if (name == "mediaclk") {
                 /* a=mediaclk:direct=0 */
-                std::vector<std::string> fields;
-                boost::split(fields, value,
-                             [line](char c) { return c == '='; });
-                if (fields.size() == 2 && fields[0] == "direct") {
+                /* a=mediaclk:direct=963214424 rate=1000/1001 */
+                if (value.substr(0, 7) == "direct=") {
                   info.stream[mid].m_ui32RTPTimestampOffset =
-                      std::stoul(fields[1]);
+                      std::stoul(value.substr(7));
                 }
               } else if (name == "ts-refclk" && !info.ignore_refclk_gmid) {
                 /* a=ts-refclk:ptp=IEEE1588-2008:00-0C-29-FF-FE-0E-90-C8:0 */
