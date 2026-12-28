@@ -740,7 +740,7 @@ std::string SessionManager::get_removed_source_sdp_(
     uint32_t session_version) const {
   std::string sdp("o=- " + std::to_string(session_id) + " " +
                   std::to_string(session_version) + " IN IP4 " +
-                  ip::address_v4(src_addr).to_string() + "\n");
+                  ip::address_v4(src_addr).to_string() + "\r\n");
   return sdp;
 }
 
@@ -829,7 +829,8 @@ std::string SessionManager::get_source_sdp_(uint32_t id,
     }
     ss << "a=mid:2\n";
   }
-  return ss.str();
+  // SDP lines end with CRLF, see RFC 8866 section 5
+  return boost::replace_all_copy(ss.str(), "\n", "\r\n");
 }
 
 std::error_code SessionManager::get_source_sdp(uint32_t id,
