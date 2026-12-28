@@ -28,6 +28,7 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <chrono>
+#include <cmath>
 #include <experimental/map>
 #include <iostream>
 #include <map>
@@ -104,6 +105,7 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
     std::string line;
     int mid = -1;
     bool dup = false;
+    double ptime[media_max]{0};
     while (getline(ssstrem, line, '\n') && mid < media_max) {
       boost::trim(line);
       ++num;
@@ -208,10 +210,7 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                 /* a=framecount:64-192 */
               } else if (name == "ptime") {
                 /* a=mediaclk:ptime=4.35374165 */
-                info.stream[mid].m_ui32MaxSamplesPerPacket =
-                    (static_cast<double>(info.stream[mid].m_ui32SamplingRate) *
-                     std::stod(value)) /
-                    1000;
+                ptime[mid] = std::stod(value);
               } else if (name == "mediaclk") {
                 /* a=mediaclk:direct=0 */
                 std::vector<std::string> fields;
@@ -332,6 +331,12 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
           }
           break;
       }
+    }
+    /* the sample rate is known only now, ptime may come before rtpmap */
+    for (int i = 0; i < media_max; ++i) {
+      info.stream[i].m_ui32MaxSamplesPerPacket = std::round(
+          static_cast<double>(info.stream[i].m_ui32SamplingRate) * ptime[i] /
+          1000);
     }
     if (dup && mid > 0) {
       /* DUP attribute and two audio media found */
