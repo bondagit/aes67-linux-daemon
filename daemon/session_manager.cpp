@@ -762,8 +762,11 @@ std::string SessionManager::get_source_sdp_(uint32_t id,
            << static_cast<double>(info.stream[0].m_ui32MaxSamplesPerPacket) *
                   1000 / static_cast<double>(sample_rate);
   std::string ptime = ss_ptime.str();
-  // remove trailing zeros or dot
-  ptime.erase(ptime.find_last_not_of("0.") + 1, std::string::npos);
+  // remove trailing zeros of the decimal part and then the dot, if last
+  ptime.erase(ptime.find_last_not_of('0') + 1, std::string::npos);
+  if (ptime.back() == '.') {
+    ptime.pop_back();
+  }
 
   // build SDP
   std::stringstream ss;

@@ -160,7 +160,7 @@ struct Client {
     return {res->status == 200, res->body};
   }
 
-  bool add_source(int id, int map_size = -1) {
+  bool add_source(int id, int map_size = -1, int max_samples_per_packet = 48) {
     std::string json = R"(
 {
   "enabled": true,
@@ -188,6 +188,7 @@ struct Client {
       map += " ]";
       boost::replace_first(json, "[ 0, 1 ]", map);
     }
+    boost::replace_first(json, "48", std::to_string(max_samples_per_packet));
     boost::replace_first(json, "ALSA", "ALSA " + std::to_string(id));
     std::string url = std::string("/api/source/") + std::to_string(id);
     auto res = cli_.Put(url.c_str(), json, "application/json");
@@ -882,6 +883,28 @@ BOOST_AUTO_TEST_CASE(add_update_remove_source) {
   BOOST_REQUIRE_MESSAGE(cli.add_source(0), "added source 0");
   BOOST_REQUIRE_MESSAGE(cli.update_source(0), "updated source 0");
   BOOST_REQUIRE_MESSAGE(cli.remove_source(0), "removed source 0");
+}
+
+BOOST_AUTO_TEST_CASE(source_check_sdp_ptime) {
+  Client cli;
+  /* packet time at 44100 Hz for the number of samples per packet */
+  const std::vector<std::pair<int, std::string>> ptimes = {
+      {48, "1.08843537415"},
+      {63, "1.428571428571"},
+      {441, "10"},
+      {882, "20"},
+      {4410, "100"}};
+  for (auto const& [samples, ptime] : ptimes) {
+    BOOST_REQUIRE_MESSAGE(cli.add_source(0, 1, samples), "added source 0");
+    auto sdp = cli.get_source_sdp(0);
+    BOOST_REQUIRE_MESSAGE(sdp.first, "got source sdp 0");
+    auto pos = sdp.second.find("a=ptime:");
+    BOOST_REQUIRE_MESSAGE(pos != std::string::npos, "found ptime");
+    pos += 8;
+    auto end = sdp.second.find_first_of("\r\n", pos);
+    BOOST_CHECK_EQUAL(sdp.second.substr(pos, end - pos), ptime);
+    BOOST_REQUIRE_MESSAGE(cli.remove_source(0), "removed source 0");
+  }
 }
 
 BOOST_AUTO_TEST_CASE(add_remove_sink) {
