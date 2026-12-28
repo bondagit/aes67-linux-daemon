@@ -937,6 +937,28 @@ BOOST_AUTO_TEST_CASE(add_sink_sdp_rtpmap_channels) {
       "not added sink 0 without sample rate");
 }
 
+BOOST_AUTO_TEST_CASE(add_sink_sdp_other_media) {
+  Client cli;
+  const std::string session = "v=0\no=- 1 0 IN IP4 10.0.0.12\ns=av\nt=0 0\n";
+  const std::string audio =
+      "m=audio 6004 RTP/AVP 98\nc=IN IP4 239.2.0.12/15\n"
+      "a=rtpmap:98 L24/48000/1\na=ptime:1\n";
+  /* the connection info of the video is not supported for the audio */
+  const std::string video =
+      "m=video 6010 RTP/AVP 96\nc=IN IP6 FF15::101\na=rtpmap:96 raw/90000\n";
+  BOOST_REQUIRE_MESSAGE(cli.add_sink_custom_sdp(0, session + audio + video),
+                        "added sink 0 with audio before video");
+  BOOST_REQUIRE_MESSAGE(cli.remove_sink(0), "removed sink 0");
+  BOOST_REQUIRE_MESSAGE(cli.add_sink_custom_sdp(0, session + video + audio),
+                        "added sink 0 with audio after video");
+  BOOST_REQUIRE_MESSAGE(cli.remove_sink(0), "removed sink 0");
+  /* the audio media is still checked after the video */
+  std::string invalid = audio;
+  boost::replace_first(invalid, "IN IP4 239.2.0.12/15", "IN IP6 FF15::101");
+  BOOST_REQUIRE_MESSAGE(!cli.add_sink_custom_sdp(0, session + video + invalid),
+                        "not added sink 0 with invalid audio after video");
+}
+
 BOOST_AUTO_TEST_CASE(source_check_sap) {
   Client cli;
   BOOST_REQUIRE_MESSAGE(cli.add_source(0), "added source 0");

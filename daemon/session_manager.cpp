@@ -98,7 +98,7 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
 
   int num = 0;
   try {
-    enum class sdp_parser_status { init, time, media };
+    enum class sdp_parser_status { init, time, media, other_media };
     sdp_parser_status status = sdp_parser_status::init;
     std::stringstream ssstrem(sdp);
     std::string line;
@@ -245,6 +245,9 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                 /* a=mid:1*/
               }
               break;
+            case sdp_parser_status::other_media:
+              /* skip attributes of non audio media */
+              break;
           }
         } break;
         case 'm': {
@@ -264,6 +267,9 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
                   std::stoi(fields[3]); /* take first payload */
               status = sdp_parser_status::media;
             }
+          } else {
+            /* skip connection info and attributes up to the next audio media */
+            status = sdp_parser_status::other_media;
           }
           break;
         }
