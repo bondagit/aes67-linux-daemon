@@ -341,9 +341,9 @@ bool SessionManager::parse_sdp(const std::string& sdp, StreamInfo& info) const {
     }
     /* the sample rate is known only now, ptime may come before rtpmap */
     for (int i = 0; i < media_max; ++i) {
-      info.stream[i].m_ui32MaxSamplesPerPacket = std::round(
-          static_cast<double>(info.stream[i].m_ui32SamplingRate) * ptime[i] /
-          1000);
+      info.stream[i].m_ui32MaxSamplesPerPacket =
+          std::round(static_cast<double>(info.stream[i].m_ui32SamplingRate) *
+                     ptime[i] / 1000);
     }
     if (dup && mid > 0) {
       /* DUP attribute and two audio media found */

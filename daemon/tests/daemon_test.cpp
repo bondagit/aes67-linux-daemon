@@ -296,7 +296,8 @@ struct Client {
 }
   )";
 
-    boost::replace_first(json, "SDP", boost::replace_all_copy(sdp, "\n", "\\n"));
+    boost::replace_first(json, "SDP",
+                         boost::replace_all_copy(sdp, "\n", "\\n"));
     boost::replace_first(json, "ALSA", "ALSA " + std::to_string(id));
     std::string url = std::string("/api/sink/") + std::to_string(id);
     auto res = cli_.Put(url.c_str(), json, "application/json");
