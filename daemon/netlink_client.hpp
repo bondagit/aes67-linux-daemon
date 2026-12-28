@@ -96,7 +96,9 @@ class NetlinkClient {
     if (deadline_.expires_at() <=
         netlink_deadline_timer::traits_type::now()) {
 #endif
-      socket_.cancel();
+      // the socket may be closed already by terminate()
+      boost::system::error_code ec;
+      socket_.cancel(ec);
 #if BOOST_VERSION >= 106600
       deadline_.expires_at(netlink_deadline_timer::time_point::max());
 #else

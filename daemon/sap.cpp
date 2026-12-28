@@ -135,8 +135,9 @@ void SAP::check_deadline() {
 #else
   if (deadline_.expiry() <= std::chrono::steady_clock::now()) {
 #endif
-    // cancel receive operation
-    socket_.cancel();
+    // cancel receive operation, the socket may be closed already by terminate()
+    boost::system::error_code ec;
+    socket_.cancel(ec);
     deadline_.expires_at(boost::asio::steady_timer::time_point::max());
     // BOOST_LOG_TRIVIAL(debug) << "SAP:: timeout expired when receiving";
   }
