@@ -706,7 +706,11 @@ std::error_code SessionManager::add_source(const StreamSource& source) {
         info.stream[1].m_usSrcPort = config_->get_rtp_port_sec();
         info.stream[1].m_usDestPort = config_->get_rtp_port_sec();
 
-        if (!IN_MULTICAST(info.stream[1].m_ui32DestIP)) {
+        if (IN_MULTICAST(info.stream[1].m_ui32DestIP)) {
+          auto mac_addr = get_mcast_mac_addr(info.stream[1].m_ui32DestIP);
+          std::copy(std::begin(mac_addr), std::end(mac_addr),
+                    info.stream[1].m_ui8DestMAC);
+        } else {
           /* reuse the MAC address found on interface 0 */
           info.stream[1].m_byTTL = 64;
         }
