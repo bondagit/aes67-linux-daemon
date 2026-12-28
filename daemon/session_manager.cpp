@@ -712,7 +712,7 @@ std::error_code SessionManager::add_source(const StreamSource& source) {
         }
         ret = driver_->add_rtp_stream(info.stream[1], info.handle[1]);
         if (ret) {
-          (void)driver_->remove_rtp_stream((*it).second.handle[0]);
+          (void)driver_->remove_rtp_stream(info.handle[0]);
           if (it != sources_.end()) {
             /* update operation failed */
             sources_.erase(source.id);
@@ -1088,7 +1088,7 @@ std::error_code SessionManager::add_sink(const StreamSink& sink) {
       }
       ret = driver_->add_rtp_stream(info.stream[1], info.handle[1]);
       if (ret) {
-        (void)driver_->remove_rtp_stream((*it).second.handle[0]);
+        (void)driver_->remove_rtp_stream(info.handle[0]);
         if (it != sinks_.end()) {
           /* update operation failed */
           sinks_.erase(sink.id);
